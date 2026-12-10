@@ -1,7 +1,13 @@
+# Render Blueprint — must use runtime: docker (not Elixir/Python native on old service).
+version: "1"
+
 services:
   - type: web
     name: bill-group
     runtime: docker
     plan: free
+    region: oregon
+    branch: main
     dockerfilePath: ./Dockerfile
     dockerContext: .
+    healthCheckPath: /_stcore/health
