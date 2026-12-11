@@ -177,7 +177,7 @@ def _write_bill_groups_sheet(worksheet: Worksheet, result: MatchResult, kno_colu
     worksheet.sheet_view.showGridLines = True
     desc_column = _export_description_column(result)
 
-    user_groups = _user_groups(result)
+    user_groups = _user_groups(result) or list(result.groups)
     smaller_groups = _smaller_groups(result)
     bill_count = user_groups[0].bill_count if user_groups else (smaller_groups[0].bill_count if smaller_groups else 0)
     user_target = _user_target_amount(result, user_groups)

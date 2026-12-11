@@ -18,14 +18,11 @@ from pathlib import Path
 import pandas as pd
 import streamlit as st
 
-from excel_export import build_workbook, invalid_frame, unmatched_frame
+from excel_export import build_workbook
 from matching_engine import (
-    MatchResult,
     count_valid_bills,
     filter_matchable_rows,
-    format_amount,
-    group_status,
-    match_cascading_groups,
+    match_repeated_groups,
     parse_money,
 )
 
@@ -429,20 +426,8 @@ def main() -> None:
     if logo_path:
         _render_brand_logo(logo_path)
     st.title("Bill Grouping")
-    st.markdown(
-        """
-        <div class="intro-panel">
-        Upload your billing Excel. You set how many bills per group and the exact group total.
-        <strong>Section 1</strong> builds as many groups as possible at your total.
-        <strong>Section 2</strong> uses smaller totals on what is left.
-        <strong>Section 3</strong> lists bills that could not join any group.
-        Each bill appears only once.
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
 
-    uploaded = st.file_uploader("Excel file", type=["xlsx", "xls"])
+    uploaded = st.file_uploader("Excel file", type=["xlsx", "xls"], accept_multiple_files=False)
     if uploaded is None:
         st.info("Upload an Excel (.xlsx) file to begin.")
         return
@@ -463,29 +448,16 @@ def main() -> None:
     time.sleep(0.15)
     file_progress.empty()
 
-    st.caption(f"{uploaded.name} · {len(table):,} rows · your file is not modified.")
-    with st.expander("Preview uploaded rows", expanded=False):
-        st.dataframe(table.head(20), width="stretch", hide_index=True)
     columns = [str(column) for column in table.columns]
     amount_column = _amount_column(table, columns)
     valid_count = count_valid_bills(table, amount_column)
-    st.caption(f"Rows with a valid amount: {valid_count:,} / {len(table):,}. Pick the Amount column if needed.")
     bill_column = _find_kno_column(table, columns, amount_column)
-    if bill_column:
-        st.caption(f"K Number column detected: {bill_column}")
     customer_column = _optional_column(columns, ("customer", "client", "party"), amount_column)
     date_column = _optional_column(columns, ("date",), amount_column)
 
-    auto_seconds = _auto_time_limit(valid_count)
-    st.subheader("Group rule")
-    st.markdown(
-        f'<div class="process-note">Matching runs automatically (max {MAX_AUTO_SECONDS} seconds for this file). '
-        f"Allow about <strong>{auto_seconds}s</strong> — the green bar shows progress.</div>",
-        unsafe_allow_html=True,
-    )
     left, right = st.columns(2)
-    bill_count = left.number_input("Bills per group", min_value=1, step=1, value=5)
-    target_total = right.number_input("Group total", min_value=0.01, step=1.0, value=5000.0, format="%.2f")
+    bill_count = left.number_input("Bill count", min_value=1, step=1, value=5)
+    target_total = right.number_input("Amount", min_value=0.01, step=1.0, value=10000.0, format="%.2f")
     submitted = st.button("Run grouping", type="primary", width="stretch")
 
     if submitted:
@@ -497,8 +469,6 @@ def main() -> None:
             )
         else:
             match_table, skipped, _invalid = filter_matchable_rows(table, amount_column)
-            if skipped:
-                st.info(f"Using {len(match_table):,} rows for grouping ({skipped:,} empty or invalid amounts skipped).")
             pack = _run_match(
                 match_table,
                 uploaded.name,
@@ -534,7 +504,7 @@ def _run_match(
 
     def worker() -> None:
         try:
-            result = match_cascading_groups(
+            result = match_repeated_groups(
                 table,
                 bill_column,
                 amount_column,
@@ -571,7 +541,7 @@ def _run_match(
         )
         time.sleep(0.3)
     worker_thread.join()
-    progress_bar.progress(1.0, text=_progress_caption("Matching finished", 1.0, time_limit))
+    progress_bar.empty()
     if errors:
         exc = errors[0]
         if isinstance(exc, ValueError) and "At least" in str(exc) and "valid bills" in str(exc):
@@ -583,84 +553,15 @@ def _run_match(
 
 
 def _show_results(pack: dict) -> None:
-    result: MatchResult = pack["result"]
     st.divider()
-    st.subheader("Results")
-    st.markdown(
-        '<div class="process-note">Grouped bills appear only inside their group in the Excel download. '
-        "Leftover bills are listed separately at the end of the file.</div>",
-        unsafe_allow_html=True,
-    )
     st.download_button(
         "Download Excel",
         data=pack["workbook"],
         file_name="bill_amount_matching.xlsx",
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         type="primary",
-    )
-    group_count = len(result.groups)
-    metrics = st.columns(4)
-    metrics[0].metric("Rows uploaded", f"{result.total_uploaded:,}")
-    metrics[1].metric("Groups built", f"{group_count:,}")
-    metrics[2].metric("Bills grouped", f"{len(result.matched_row_indices):,}")
-    metrics[3].metric("Leftover bills", f"{len(result.unmatched_row_indices):,}")
-    if group_count and result.groups:
-        from collections import Counter
-
-        by_total = Counter(format_amount(g.requested_amount) for g in result.groups)
-        parts = [f"{count} groups @ {total}" for total, count in sorted(by_total.items(), key=lambda x: -x[1])]
-        st.info("Breakdown: " + " · ".join(parts[:8]))
-    if result.timed_out:
-        st.warning(result.matching_status)
-    elif result.status_label in {"All targets matched", "Groups created"}:
-        st.success(result.matching_status)
-    elif result.status_label == "Partial match":
-        st.info(result.matching_status)
-    elif result.status_label == "Solver error":
-        st.error(result.matching_status)
-    else:
-        st.warning(result.matching_status)
-    st.caption(f"Solver status: {result.solver_status}. Auto time budget: up to {min(MAX_AUTO_SECONDS, int(result.time_limit_seconds))}s.")
-    for warning in result.warnings:
-        st.warning(warning)
-    st.dataframe(
-        pd.DataFrame(
-            [
-                {
-                    "Group": group.group_id,
-                    "Bills": group.bill_count,
-                    "Target total": float(group.requested_amount),
-                    "Status": group_status(group),
-                    "Bills used": len(group.row_indices),
-                    "Actual total": float(group.actual_amount) if group.matched else None,
-                    "Note": group.note,
-                }
-                for group in result.groups
-            ]
-        ),
         width="stretch",
-        hide_index=True,
     )
-    unmatched = unmatched_frame(result)
-    invalid = invalid_frame(result)
-    leftover_tab, invalid_tab = st.tabs(
-        [f"Leftover only ({len(unmatched):,})", f"Invalid rows ({len(invalid):,})"]
-    )
-    with leftover_tab:
-        _show_preview(unmatched, "No leftover bills — every bill is in a group.")
-    with invalid_tab:
-        _show_preview(invalid, "No invalid records.")
-
-
-def _show_preview(frame: pd.DataFrame, empty_message: str) -> None:
-    if frame.empty:
-        st.write(empty_message)
-        return
-    if len(frame) > 500:
-        st.caption(f"Showing the first 500 of {len(frame):,} rows. The download contains every row.")
-        st.dataframe(frame.head(500), width="stretch", hide_index=True)
-    else:
-        st.dataframe(frame, width="stretch", hide_index=True)
 
 
 def _name_three_data_columns(table: pd.DataFrame) -> pd.DataFrame:

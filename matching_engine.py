@@ -300,6 +300,7 @@ def match_repeated_groups(
     amounts_by_row, invalid_rows, warnings, duplicate_count, empty_bill_count = _prepare_bill_pool(
         table, bill_column, amount_column, progress
     )
+    warnings.insert(0, f"User target: {format_amount(amount)} — {bill_count} bills per group")
     if len(table) > 20000:
         warnings.append(
             f"The file has {len(table):,} rows. Matching runs until no more groups fit or the time limit is reached."
@@ -341,7 +342,7 @@ def match_repeated_groups(
                 actual_amount=paise_to_amount(actual_paise),
                 actual_paise=actual_paise,
                 row_indices=row_indices,
-                note=f"Exact match. {bill_count} bills sum to the target.",
+                note=f"User rule. {bill_count} bills sum to {format_amount(amount)}.",
             )
         )
 
