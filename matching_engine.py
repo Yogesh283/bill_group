@@ -272,18 +272,22 @@ def match_repeated_groups(
     amount: Decimal,
     paise: int,
     *,
+    bill_counts: tuple[int, ...] | None = None,
     time_limit_seconds: float = 30.0,
     progress: ProgressCallback | None = None,
 ) -> MatchResult:
-    """Build as many identical groups as possible: `bill_count` bills summing to `paise` each.
+    """Build as many disjoint groups as possible; each group sums to `paise`.
 
-    Bills used in one group are removed before the next group is searched. Search stops
-    when no exact group remains, the pool is too small, or the time limit is reached.
+    When `bill_counts` has one value, every group uses that many bills. When it has
+    several (e.g. 6 and 7), each group may use any allowed size (optimization, not greedy
+    itertools). Unmatched bills are left for export as remaining rows.
     """
+    allowed_sizes = tuple(sorted({int(n) for n in (bill_counts or (bill_count,)) if int(n) > 0}))
+    if not allowed_sizes:
+        raise ValueError("Bill count must be at least 1.")
+    bill_count = bill_count if bill_count in allowed_sizes else allowed_sizes[0]
     if time_limit_seconds <= 0:
         raise ValueError("Solver time limit must be greater than 0 seconds.")
-    if bill_count < 1:
-        raise ValueError("Bill count must be at least 1.")
     if paise <= 0:
         raise ValueError("Total amount must be greater than zero.")
 
@@ -300,7 +304,12 @@ def match_repeated_groups(
     amounts_by_row, invalid_rows, warnings, duplicate_count, empty_bill_count = _prepare_bill_pool(
         table, bill_column, amount_column, progress
     )
-    warnings.insert(0, f"User target: {format_amount(amount)} — {bill_count} bills per group")
+    size_text = (
+        f"{allowed_sizes[0]} bills per group"
+        if len(allowed_sizes) == 1
+        else " or ".join(str(n) for n in allowed_sizes) + " bills per group"
+    )
+    warnings.insert(0, f"User target: {format_amount(amount)} — {size_text}")
     if len(table) > 20000:
         warnings.append(
             f"The file has {len(table):,} rows. Matching runs until no more groups fit or the time limit is reached."
@@ -308,7 +317,8 @@ def match_repeated_groups(
 
     started = time.perf_counter()
     amount_groups = _amount_groups_for_rows(amounts_by_row, set(amounts_by_row))
-    prepared = _prepare_target(1, bill_count, amount, paise, amount_groups)
+    min_size = allowed_sizes[0]
+    prepared = _prepare_target(1, min_size, amount, paise, amount_groups)
     groups: list[TargetGroup] = []
     solutions_seen = 0
     timed_out = False
@@ -317,32 +327,42 @@ def match_repeated_groups(
     if prepared.structural_note is None:
         report(
             0.25,
-            f"Finding groups of {bill_count} bills totaling {format_amount(amount)}",
+            f"Finding groups ({size_text}) totaling {format_amount(amount)}",
         )
-        pack = _max_uniform_groups_joint(
-            amount_groups,
-            bill_count,
-            paise,
-            float(time_limit_seconds),
-            progress,
-        )
+        if len(allowed_sizes) == 1:
+            pack = _max_uniform_groups_joint(
+                amount_groups,
+                allowed_sizes[0],
+                paise,
+                float(time_limit_seconds),
+                progress,
+            )
+        else:
+            pack = _max_variable_size_groups_joint(
+                amount_groups,
+                allowed_sizes,
+                paise,
+                float(time_limit_seconds),
+                progress,
+            )
         assignment = pack.assignment
         solutions_seen = pack.solutions_seen
         timed_out = pack.timed_out
         last_solver_status = pack.status_name
     for group_id, row_indices in sorted(assignment.items()):
         actual_paise = sum(_amount_to_paise(amounts_by_row[index]) for index in row_indices)
+        used_count = len(row_indices)
         groups.append(
             TargetGroup(
                 group_id=group_id,
-                bill_count=bill_count,
+                bill_count=used_count,
                 requested_amount=amount,
                 requested_paise=paise,
                 matched=True,
                 actual_amount=paise_to_amount(actual_paise),
                 actual_paise=actual_paise,
                 row_indices=row_indices,
-                note=f"User rule. {bill_count} bills sum to {format_amount(amount)}.",
+                note=f"User rule. {used_count} bills sum to {format_amount(amount)}.",
             )
         )
 
@@ -357,26 +377,26 @@ def match_repeated_groups(
         if timed_out:
             status_label = "Partial match"
             matching_status = (
-                f"{len(groups)} groups were created before the time limit. "
-                f"Each group has {bill_count} bills totaling {total_text}. "
+                f"{len(groups)} groups were created before the time limit ({size_text}). "
+                f"Each group totals {total_text}. "
                 f"{len(unmatched_row_indices):,} bills remain unmatched."
             )
         else:
             status_label = "Groups created"
             matching_status = (
-                f"{len(groups)} groups were created. Each has {bill_count} bills totaling {total_text}. "
+                f"{len(groups)} groups were created ({size_text}). Each totals {total_text}. "
                 f"{len(unmatched_row_indices):,} bills could not be grouped and are listed separately."
             )
     elif timed_out:
         status_label = "Time limit reached"
         matching_status = (
-            f"No group of {bill_count} bills totaling {total_text} was found before the time limit. "
+            f"No group ({size_text}) totaling {total_text} was found before the time limit. "
             "This does not prove that no group exists."
         )
     else:
         status_label = "No exact match"
         matching_status = (
-            f"No group of {bill_count} bills totaling {total_text} could be formed from these bills."
+            f"No group ({size_text}) totaling {total_text} could be formed from these bills."
         )
 
     report(1.0, "Matching finished")
@@ -1458,6 +1478,162 @@ def _max_uniform_groups_joint(
         slice_seconds = max(0.2, deadline - time.perf_counter())
         ok, assignment, seen, solved_name, timed = _try_k_uniform_groups(
             amount_groups, bill_count, paise, 1, slice_seconds
+        )
+        solutions_seen += seen
+        if ok and assignment:
+            best_assignment = assignment
+            best_k = 1
+            status_name = solved_name
+        if timed:
+            timed_out = True
+
+    return _UniformGroupPack(best_assignment, solutions_seen, timed_out, status_name)
+
+
+def _try_k_variable_size_groups(
+    amount_groups: list[_AmountGroup],
+    allowed_sizes: tuple[int, ...],
+    paise: int,
+    group_count: int,
+    time_limit_seconds: float,
+) -> tuple[bool, dict[int, list[int]], int, str, bool]:
+    allowed_sizes = tuple(sorted(set(int(n) for n in allowed_sizes)))
+    if len(allowed_sizes) == 1:
+        return _try_k_uniform_groups(
+            amount_groups, allowed_sizes[0], paise, group_count, time_limit_seconds
+        )
+    if group_count <= 0:
+        return True, {}, 0, "OPTIMAL", False
+    eligible = [index for index, group in enumerate(amount_groups) if group.paise <= paise]
+    if not eligible:
+        return False, {}, 0, "INFEASIBLE", False
+    divisor = 0
+    for index in eligible:
+        divisor = gcd(divisor, amount_groups[index].paise)
+    divisor = divisor or 1
+    if paise % divisor != 0:
+        return False, {}, 0, "INFEASIBLE", False
+
+    size_domain = cp_model.Domain.FromValues(list(allowed_sizes))
+    model = cp_model.CpModel()
+    used_vars: dict[tuple[int, int], cp_model.IntVar] = {}
+    for slot in range(group_count):
+        size_var = model.NewIntVarFromDomain(size_domain, f"sz_{group_count}_{slot}")
+        terms: list[cp_model.IntVar] = []
+        coeffs: list[int] = []
+        for position in eligible:
+            group = amount_groups[position]
+            var = model.NewIntVar(0, len(group.row_indices), f"u_{group_count}_{position}_{slot}")
+            used_vars[(position, slot)] = var
+            terms.append(var)
+            coeffs.append(group.paise // divisor)
+        model.Add(sum(terms) == size_var)
+        model.Add(cp_model.LinearExpr.weighted_sum(terms, coeffs) == paise // divisor)
+
+    for position, group in enumerate(amount_groups):
+        vars_for_amount = [used_vars[(position, slot)] for slot in range(group_count) if (position, slot) in used_vars]
+        if vars_for_amount:
+            model.Add(sum(vars_for_amount) <= len(group.row_indices))
+
+    solver = cp_model.CpSolver()
+    solver.parameters.max_time_in_seconds = max(0.08, time_limit_seconds)
+    solver.parameters.num_search_workers = max(1, min(4, os.cpu_count() or 1))
+    solver.parameters.random_seed = 1
+    solver.parameters.cp_model_probing_level = 1
+    status = solver.Solve(model)
+    status_name = solver.StatusName(status)
+    timed_out = status in (cp_model.UNKNOWN,)
+    if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+        return False, {}, 0, status_name, timed_out
+
+    pools = {position: list(group.row_indices) for position, group in enumerate(amount_groups)}
+    assignment: dict[int, list[int]] = {}
+    for slot in range(group_count):
+        chosen: list[int] = []
+        total_paise = 0
+        expected_size = 0
+        for position in eligible:
+            need = solver.Value(used_vars[(position, slot)])
+            if need <= 0:
+                continue
+            pool = pools[position]
+            if need > len(pool):
+                return False, {}, 0, "SOLVER_ERROR", False
+            chosen.extend(pool[:need])
+            del pool[:need]
+            total_paise += need * amount_groups[position].paise
+            expected_size += need
+        if expected_size not in allowed_sizes or total_paise != paise:
+            return False, {}, 0, "SOLVER_ERROR", False
+        assignment[slot + 1] = sorted(chosen)
+    return True, assignment, 1, status_name, timed_out
+
+
+def _max_variable_size_groups_joint(
+    amount_groups: list[_AmountGroup],
+    allowed_sizes: tuple[int, ...],
+    paise: int,
+    time_limit_seconds: float,
+    progress: ProgressCallback | None,
+) -> _UniformGroupPack:
+    allowed_sizes = tuple(sorted(set(int(n) for n in allowed_sizes)))
+    if len(allowed_sizes) == 1:
+        return _max_uniform_groups_joint(
+            amount_groups, allowed_sizes[0], paise, time_limit_seconds, progress
+        )
+    min_size = allowed_sizes[0]
+    bill_pool: dict[int, Decimal] = {}
+    for group in amount_groups:
+        for index in group.row_indices:
+            bill_pool[index] = paise_to_amount(group.paise)
+    max_groups = sum(len(group.row_indices) for group in amount_groups) // min_size
+    if max_groups <= 0:
+        return _UniformGroupPack({}, 0, False, "INFEASIBLE")
+
+    deadline = time.perf_counter() + time_limit_seconds
+    best_assignment: dict[int, list[int]] = {}
+    best_k = 0
+    solutions_seen = 0
+    timed_out = False
+    status_name = "INFEASIBLE"
+    greedy_hint = 0
+    for size in allowed_sizes:
+        greedy_hint = max(
+            greedy_hint,
+            _count_disjoint_groups(bill_pool, size, paise, min(2.0, max(0.4, time_limit_seconds * 0.12))),
+        )
+    upper = min(max_groups, greedy_hint + 1) if greedy_hint > 0 else max_groups
+    upper = max(1, upper)
+    low, high = 0, upper
+
+    while low <= high and time.perf_counter() < deadline:
+        mid = (low + high) // 2
+        if mid <= 0:
+            low = 1
+            continue
+        if progress is not None:
+            progress(0.35, f"Checking {mid} groups together")
+        slice_seconds = max(0.18, min(4.0, (deadline - time.perf_counter()) / 2))
+        ok, assignment, seen, solved_name, timed = _try_k_variable_size_groups(
+            amount_groups, allowed_sizes, paise, mid, slice_seconds
+        )
+        solutions_seen += seen
+        if ok and assignment:
+            best_k = mid
+            best_assignment = assignment
+            status_name = solved_name
+            low = mid + 1
+            continue
+        if timed:
+            timed_out = True
+            if best_k > 0:
+                break
+        high = mid - 1
+
+    if best_k == 0 and time.perf_counter() < deadline:
+        slice_seconds = max(0.2, deadline - time.perf_counter())
+        ok, assignment, seen, solved_name, timed = _try_k_variable_size_groups(
+            amount_groups, allowed_sizes, paise, 1, slice_seconds
         )
         solutions_seen += seen
         if ok and assignment:

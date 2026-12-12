@@ -455,17 +455,24 @@ def main() -> None:
     customer_column = _optional_column(columns, ("customer", "client", "party"), amount_column)
     date_column = _optional_column(columns, ("date",), amount_column)
 
+    _BILL_COUNT_OPTIONS: dict[str, tuple[int, ...]] = {
+        "6 or 7": (6, 7),
+        "6": (6,),
+        "7": (7,),
+    }
     left, right = st.columns(2)
-    bill_count = left.number_input("Bill count", min_value=1, step=1, value=5)
+    bill_label = left.selectbox("Bill count", list(_BILL_COUNT_OPTIONS.keys()), index=0)
+    bill_sizes = _BILL_COUNT_OPTIONS[bill_label]
+    bill_count = min(bill_sizes)
     target_total = right.number_input("Amount", min_value=0.01, step=1.0, value=10000.0, format="%.2f")
     submitted = st.button("Run grouping", type="primary", width="stretch")
 
     if submitted:
         pack = None
-        if valid_count < int(bill_count):
+        if valid_count < bill_count:
             st.error(
-                f"Only {valid_count:,} rows have a valid amount; you need at least {int(bill_count)} for one group. "
-                "Select the Amount column or fix the sheet."
+                f"Only {valid_count:,} rows have a valid amount; you need at least {bill_count} for one group. "
+                "Check the Amount column or the sheet."
             )
         else:
             match_table, skipped, _invalid = filter_matchable_rows(table, amount_column)
@@ -476,7 +483,8 @@ def main() -> None:
                 amount_column,
                 customer_column,
                 date_column,
-                int(bill_count),
+                bill_count,
+                bill_sizes,
                 float(target_total),
                 _auto_time_limit(len(match_table)),
             )
@@ -488,7 +496,16 @@ def main() -> None:
 
 
 def _run_match(
-    table, source_name, bill_column, amount_column, customer_column, date_column, bill_count, target_total, time_limit
+    table,
+    source_name,
+    bill_column,
+    amount_column,
+    customer_column,
+    date_column,
+    bill_count,
+    bill_sizes,
+    target_total,
+    time_limit,
 ):
     amount, paise, error = parse_money(target_total)
     if error or amount is None or paise is None or paise <= 0:
@@ -511,6 +528,7 @@ def _run_match(
                 bill_count,
                 amount,
                 paise,
+                bill_counts=bill_sizes if len(bill_sizes) > 1 else None,
                 time_limit_seconds=time_limit,
                 progress=progress,
             )
