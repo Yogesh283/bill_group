@@ -70,7 +70,7 @@ def _parse_bill_sizes(text: str) -> tuple[int, ...]:
 
 def _auto_time_limit(row_count: int) -> int:
     rows = max(1, int(row_count))
-    return min(MAX_AUTO_SECONDS, max(50, 45 + rows // 18))
+    return min(MAX_AUTO_SECONDS, max(90, 60 + rows // 8))
 
 
 def _progress_caption(message: str, fraction: float, time_limit: int) -> str:

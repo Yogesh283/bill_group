@@ -998,7 +998,7 @@ def _fast_find_one_group(
         return None
     if size == 3:
         return _dfs_exact_group(bills, 3, target_paise, 120_000, deadline)
-    budget = max(80_000, 400_000 // max(1, size - 2))
+    budget = max(200_000, 800_000 // max(1, size - 2))
     return _dfs_exact_group(bills, size, target_paise, budget, deadline)
 
 
@@ -1024,30 +1024,36 @@ def _max_repeated_groups_sequential(
 
     while len(remaining) >= min_size and time.perf_counter() < deadline:
         amount_groups = _amount_groups_for_rows(amounts_by_row, remaining)
-        time_left = deadline - time.perf_counter()
-        slice_seconds = max(0.35, min(10.0, time_left / max(1.5, len(remaining) / max(min_size, 1))))
-        chosen: _SolveInfo | None = None
-        chosen_size: int | None = None
+        fast_rows: list[int] | None = None
         for size in allowed_sizes:
             prepared = _prepare_target(1, size, amount, paise, amount_groups)
             if prepared.structural_note:
                 continue
             fast_rows = _fast_find_one_group(amounts_by_row, remaining, size, paise, deadline)
             if fast_rows is not None:
-                chosen = _SolveInfo("EXACT", False, True, 0.0, 1, {1: fast_rows})
-                chosen_size = size
                 break
-            solved = _solve_single(amount_groups, prepared, slice_seconds, None)
+        if fast_rows is not None:
+            assignment[group_id] = sorted(fast_rows)
+            remaining.difference_update(fast_rows)
+            group_id += 1
+            if progress is not None and group_id % 8 == 0:
+                progress(0.25 + min(0.55, group_id / 80.0), f"Built {group_id - 1} groups")
+            continue
+        chosen: _SolveInfo | None = None
+        for size in allowed_sizes:
+            prepared = _prepare_target(1, size, amount, paise, amount_groups)
+            if prepared.structural_note:
+                continue
+            left = deadline - time.perf_counter()
+            if left < 0.25:
+                break
+            solved = _solve_single(amount_groups, prepared, max(1.0, min(12.0, left)), None)
             solutions_seen += solved.solutions_seen
-            if solved.assignment and (chosen_size is None or size < chosen_size):
+            if solved.assignment:
                 chosen = solved
-                chosen_size = size
-            elif solved.timed_out:
-                timed_out = True
+                break
         if chosen is None or not chosen.assignment:
             break
-        if chosen.timed_out:
-            timed_out = True
         row_indices = chosen.assignment[1]
         assignment[group_id] = sorted(row_indices)
         remaining.difference_update(row_indices)
@@ -1055,8 +1061,7 @@ def _max_repeated_groups_sequential(
         if progress is not None and group_id % 8 == 0:
             progress(0.25 + min(0.55, group_id / 80.0), f"Built {group_id - 1} groups")
 
-    if len(remaining) >= min_size and time.perf_counter() >= deadline - 0.05:
-        timed_out = True
+    timed_out = len(remaining) >= min_size and time.perf_counter() >= deadline - 0.05
     status_name = "OPTIMAL" if assignment and not timed_out else ("FEASIBLE" if assignment else "INFEASIBLE")
     return _UniformGroupPack(assignment, solutions_seen, timed_out, status_name)
 
