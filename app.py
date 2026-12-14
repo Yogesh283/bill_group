@@ -614,6 +614,7 @@ def _run_match(
                 ),
                 "customer_column": customer_column,
                 "date_column": date_column,
+                "source_name": source_name,
             }
         except Exception as exc:
             errors.append(exc)
@@ -652,9 +653,15 @@ def _show_results(pack: dict) -> None:
         st.success(result.matching_status)
     else:
         st.warning(result.matching_status)
+    workbook = build_workbook(
+        result,
+        customer_column=pack.get("customer_column"),
+        date_column=pack.get("date_column"),
+        source_name=pack.get("source_name", ""),
+    )
     st.download_button(
         "Download Excel",
-        data=pack["workbook"],
+        data=workbook,
         file_name="bill_amount_matching.xlsx",
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         type="primary",

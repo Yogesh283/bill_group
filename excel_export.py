@@ -96,6 +96,17 @@ def _user_groups(result: MatchResult) -> list:
     return [group for group in result.groups if group.note.startswith("User rule")]
 
 
+def _groups_for_export(result: MatchResult) -> list:
+    """All matched groups for the Excel download (not only notes starting with User rule)."""
+    smaller = _smaller_groups(result)
+    if not smaller:
+        return sorted(result.groups, key=lambda group: group.group_id)
+    primary = [group for group in result.groups if group not in smaller]
+    if primary:
+        return sorted(primary, key=lambda group: group.group_id)
+    return sorted(result.groups, key=lambda group: group.group_id)
+
+
 def _smaller_groups(result: MatchResult) -> list:
     return [group for group in result.groups if group.note.startswith("Smaller total")]
 
@@ -177,10 +188,10 @@ def _write_bill_groups_sheet(worksheet: Worksheet, result: MatchResult, kno_colu
     worksheet.sheet_view.showGridLines = True
     desc_column = _export_description_column(result)
 
-    user_groups = _user_groups(result) or list(result.groups)
+    export_groups = _groups_for_export(result)
     smaller_groups = _smaller_groups(result)
-    bill_count = user_groups[0].bill_count if user_groups else (smaller_groups[0].bill_count if smaller_groups else 0)
-    user_target = _user_target_amount(result, user_groups)
+    bill_count = export_groups[0].bill_count if export_groups else (smaller_groups[0].bill_count if smaller_groups else 0)
+    user_target = _user_target_amount(result, _user_groups(result) or export_groups)
 
     worksheet.append(["Group", "KNO", "Amount", "Description"])
     for cell in worksheet[1]:
@@ -189,8 +200,8 @@ def _write_bill_groups_sheet(worksheet: Worksheet, result: MatchResult, kno_colu
     if bill_count and user_target is not None:
         _append_rule_row(worksheet, bill_count, user_target)
 
-    if user_groups:
-        _append_formatted_group_blocks(worksheet, result, kno_column, desc_column, user_groups)
+    if export_groups:
+        _append_formatted_group_blocks(worksheet, result, kno_column, desc_column, export_groups)
         worksheet.append([None, None, None, None])
 
     if bill_count and user_target is not None:
@@ -238,16 +249,18 @@ def _append_formatted_group_blocks(
     for group_index, group in enumerate(groups):
         serial += 1
         header_row = worksheet.max_row + 1
-        worksheet.append([f"Group: {serial}", None, None, None])
-        worksheet.cell(header_row, 1).font = BODY_FONT
-        for index in group.row_indices:
-            _append_bill_row_formatted(worksheet, result, kno_column, desc_column, index, group_cell="")
+        worksheet.append([f"Group {serial}", None, None, None])
+        worksheet.cell(header_row, 1).font = SECTION_FONT
+        ordered = sorted(group.row_indices)
+        for bill_index, row_index in enumerate(ordered):
+            label = f"Group {serial}" if bill_index == 0 else ""
+            _append_bill_row_formatted(worksheet, result, kno_column, desc_column, row_index, group_cell=label)
         total = _amount_for_excel(float(group.actual_amount))
         sum_row = worksheet.max_row + 1
-        worksheet.append([f"Sum Group {serial}:", None, None, total])
+        worksheet.append([f"Group {serial} Total", None, total, None])
         worksheet.cell(sum_row, 1).font = BODY_FONT
-        worksheet.cell(sum_row, 4).font = BODY_FONT
-        worksheet.cell(sum_row, 4).number_format = INTEGER_FORMAT if isinstance(total, int) else MONEY_FORMAT
+        worksheet.cell(sum_row, 3).font = BODY_FONT
+        worksheet.cell(sum_row, 3).number_format = INTEGER_FORMAT if isinstance(total, int) else MONEY_FORMAT
         if group_index < len(groups) - 1:
             for _ in range(GROUP_GAP_ROWS):
                 worksheet.append([None, None, None, None])
