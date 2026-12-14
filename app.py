@@ -88,6 +88,53 @@ def _render_brand_logo(logo_path: Path) -> None:
     )
 
 
+def _valid_amount_cells(table: pd.DataFrame, column: str) -> int:
+    sample = table[column].head(min(800, len(table)))
+    return sum(1 for value in sample if parse_money(value)[2] is None)
+
+
+def _drop_export_metadata(table: pd.DataFrame) -> pd.DataFrame:
+    if table.empty:
+        return table
+    frame = table.copy()
+    first = frame.iloc[:, 0].astype(str).str.strip().str.lower()
+    keep = ~first.str.contains("left out records", na=False)
+    for index in frame.index:
+        row = frame.loc[index]
+        lead = str(row.iloc[0]).strip().upper()
+        values = [str(value).strip().upper() for value in row.tolist() if value is not None and str(value).strip()]
+        if lead == "KNO" and any(value == "AMOUNT" for value in values):
+            keep.loc[index] = False
+    return frame.loc[keep].reset_index(drop=True)
+
+
+def _fix_kno_export_shift(table: pd.DataFrame) -> pd.DataFrame:
+    names = {str(column): column for column in table.columns}
+    if not {"Group", "KNO", "Amount"}.issubset(names):
+        return table
+    group_col = names["Group"]
+    kno_col = names["KNO"]
+    amount_col = names["Amount"]
+    sample = table.head(min(80, len(table)))
+    kno_valid = _valid_amount_cells(sample, kno_col)
+    amount_valid = _valid_amount_cells(sample, amount_col)
+    text_amount = sample[amount_col].astype(str).str.contains(r"[A-Za-z]", regex=True).mean() > 0.4
+    numeric_group = sample[group_col].astype(str).str.replace(".", "", regex=False).str.isdigit().mean() > 0.4
+    if kno_valid >= max(5, amount_valid * 2) and text_amount and numeric_group:
+        repaired = pd.DataFrame(
+            {
+                "KNO": table[group_col],
+                "Amount": table[kno_col],
+                "Description": table[amount_col],
+            }
+        )
+        if "Description" in names:
+            desc_col = names["Description"]
+            repaired["Description"] = table[desc_col].where(table[desc_col].notna(), repaired["Description"])
+        return repaired
+    return table
+
+
 def load_excel(data: bytes, filename: str) -> pd.DataFrame:
     """Read the first worksheet of an .xlsx file into a cleaned table."""
     lowered = filename.strip().lower()
@@ -112,6 +159,8 @@ def load_excel(data: bytes, filename: str) -> pd.DataFrame:
             ) from exc
         table.columns = ["Amount"] if table.shape[1] == 1 else [f"Column {i + 1}" for i in range(table.shape[1])]
     table = _normalize_table(table)
+    table = _drop_export_metadata(table)
+    table = _fix_kno_export_shift(table)
     return _name_three_data_columns(table)
 
 
@@ -597,7 +646,12 @@ def _run_match(
 
 
 def _show_results(pack: dict) -> None:
+    result = pack["result"]
     st.divider()
+    if result.groups:
+        st.success(result.matching_status)
+    else:
+        st.warning(result.matching_status)
     st.download_button(
         "Download Excel",
         data=pack["workbook"],
@@ -668,8 +722,16 @@ def _amount_column(table: pd.DataFrame, columns: list[str]) -> str:
     if len(columns) == 1:
         st.caption(f"Amount column: {columns[0]}")
         return columns[0]
-    keyword_index = _guess_index(columns, ("amount", "amt", "total"))
     scored_index = _score_amount_columns(table, columns)
+    min_valid = max(3, len(table) // 20)
+    if "Amount" in columns and _valid_amount_cells(table, "Amount") >= min_valid:
+        st.caption("Amount column: Amount")
+        return "Amount"
+    chosen = columns[scored_index]
+    if _valid_amount_cells(table, chosen) >= min_valid:
+        st.caption(f"Amount column: {chosen}")
+        return chosen
+    keyword_index = _guess_index(columns, ("amount", "amt", "total"))
     default_index = keyword_index if keyword_index > 0 or "amount" in columns[keyword_index].lower() else scored_index
     return st.selectbox("Amount column", columns, index=default_index)
 
