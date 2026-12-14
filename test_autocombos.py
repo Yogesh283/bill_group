@@ -34,6 +34,22 @@ def save_rows(path: Path, rows, header=True):
     book.close()
 
 
+def save_kno_export(path: Path, rows):
+    book = Workbook()
+    sheet = book.active
+    sheet.append(["Group", "KNO", "Amount", "Description"])
+    sheet.append([None, None, None, None])
+    sheet.append(["Left Out Records:", None, None, None])
+    sheet.append(["KNO", "Amount", "Description", None])
+    for row in rows:
+        sheet.append(list(row))
+    book.save(path)
+    book.close()
+
+
+USER_MATCHING_FILE = Path(r"C:\Users\yogib\Downloads\bill_amount_matching (3).xlsx")
+
+
 class ParseTests(unittest.TestCase):
     def test_sizes_and_targets(self):
         self.assertEqual(parse_sizes("4,5,6"), [4, 5, 6])
@@ -240,6 +256,47 @@ class GroupingTests(unittest.TestCase):
             self.assertEqual(stats["remaining"], 0)
             self.assertTrue(run.optimality_proven)
             self.assertEqual(account_all_group_rows(run), [])
+
+    def test_kno_export_layout_finds_manual_combo_amounts(self):
+        manual_amounts = {7942, 7941, 2789, 713, 615}
+        filler = [(f"32{i:010d}", 9000 + i, "JDVVNL", None) for i in range(20)]
+        rows = [(f"32042502545{i}", amount, "JDVVNL", None) for i, amount in enumerate(manual_amounts)]
+        rows.extend(filler)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "kno_export.xlsx"
+            save_kno_export(path, rows)
+            original = path.read_bytes()
+            data = read_workbook(path)
+            self.assertEqual(len(data.invalid), 0)
+            self.assertEqual(len(data.bills), len(rows))
+            for amount in manual_amounts:
+                self.assertEqual(sum(1 for bill in data.bills if bill.paise == amount * 100), 1)
+            run = group_bills(data, None, 5, 2_000_000, 15, threading.Event())
+            self.assertGreaterEqual(len(run.combos), 1)
+            manual_found = any(
+                {bill.paise for bill in combo.bills} == {amount * 100 for amount in manual_amounts}
+                for combo in run.combos
+            )
+            self.assertTrue(manual_found)
+            self.assertEqual(path.read_bytes(), original)
+            self.assertEqual(account_all_group_rows(run), [])
+
+    def test_user_matching_workbook_regression(self):
+        if not USER_MATCHING_FILE.exists():
+            self.skipTest("bill_amount_matching (3).xlsx is not on this machine")
+        original = USER_MATCHING_FILE.read_bytes()
+        data = read_workbook(USER_MATCHING_FILE)
+        self.assertEqual(len(data.bills), 250)
+        self.assertEqual(len(data.invalid), 0)
+        manual = {794200, 794100, 278900, 71300, 61500}
+        self.assertTrue(all(any(bill.paise == paise for bill in data.bills) for paise in manual))
+        run = group_bills(data, None, 5, 2_000_000, 40, threading.Event())
+        self.assertGreaterEqual(len(run.combos), 1)
+        self.assertTrue(
+            any(sum(bill.paise for bill in combo.bills) == 2_000_000 and len(combo.bills) == 5 for combo in run.combos)
+        )
+        self.assertEqual(USER_MATCHING_FILE.read_bytes(), original)
+        self.assertEqual(account_all_group_rows(run), [])
 
 
 if __name__ == "__main__":

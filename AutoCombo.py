@@ -264,13 +264,157 @@ def save_settings(sizes_text: str, targets_text: str, seconds: int, grouping: di
 
 
 def _header_amount(value) -> bool:
+    """True only for spreadsheet column titles, not invalid amount cells."""
     if value is None or isinstance(value, (int, float, Decimal)) and not isinstance(value, bool):
         return False
     text = str(value).strip()
     if not text or not any(ch.isalpha() for ch in text):
         return False
-    paise, _amount, error = parse_amount(text)
-    return error is not None or paise is None
+    if any(character.isdigit() for character in text):
+        return False
+    lowered = text.lower()
+    header_tokens = (
+        "amount",
+        "bill amount",
+        "total amount",
+        "company name",
+        "company",
+        "department",
+        "description",
+        "bill number",
+        "bill no",
+        "kno",
+        "group",
+    )
+    if lowered in header_tokens or any(token == lowered for token in header_tokens):
+        return True
+    if "amount" in lowered and len(lowered) <= 24:
+        return True
+    return False
+
+
+_LAYOUT_CLASSIC = {"company": 0, "number": 1, "amount": 2}
+_LAYOUT_KNO = {"company": 2, "number": 0, "amount": 1}
+
+
+def _pad_row(row, width: int = 4) -> list:
+    values = list(row) if row else []
+    while len(values) < width:
+        values.append(None)
+    return values
+
+
+def _row_empty(values: list) -> bool:
+    return all(cell is None or str(cell).strip() == "" for cell in values)
+
+
+def _is_metadata_row(values: list) -> bool:
+    label = cell_text(values[0]).strip().lower()
+    if not label:
+        return False
+    markers = ("left out records", "left out bills", "remaining bills", "total remaining", "bill combos", "summary")
+    return any(marker in label for marker in markers)
+
+
+def _looks_like_bill_number(value) -> bool:
+    text = cell_text(value)
+    if not text:
+        return False
+    if text.replace(".", "").isdigit():
+        return True
+    if len(text) >= 4 and sum(character.isdigit() for character in text) >= len(text) - 1:
+        return True
+    return False
+
+
+def _infer_layout(values: list) -> dict[str, int] | None:
+    values = _pad_row(values)
+    _, _, err_amount_c = parse_amount(values[2])
+    _, _, err_amount_b = parse_amount(values[1])
+    if err_amount_c is None:
+        return dict(_LAYOUT_CLASSIC)
+    if err_amount_b is None and _looks_like_bill_number(values[0]):
+        return dict(_LAYOUT_KNO)
+    return None
+
+
+def _layout_from_header(values: list) -> dict[str, int] | None:
+    labels = [cell_text(cell).strip().lower() for cell in _pad_row(values, 8)]
+    if not any(labels):
+        return None
+    amount_i = number_i = company_i = None
+    for index, label in enumerate(labels):
+        if not label:
+            continue
+        if "amount" in label and "total" not in label and "remaining" not in label:
+            amount_i = index if amount_i is None else amount_i
+        if label in {"kno", "bill number", "bill no", "billno"} or "bill number" in label:
+            number_i = index
+        if any(word in label for word in ("company", "department", "description", "vendor")):
+            company_i = index
+    if amount_i is None:
+        return None
+    if number_i is None:
+        for index, label in enumerate(labels):
+            if index != amount_i and label and "amount" not in label and label not in {"group", "description"}:
+                if label in {"kno", "bill number", "bill no"}:
+                    number_i = index
+                    break
+        if number_i is None:
+            for index in range(len(labels)):
+                if index not in {amount_i, company_i}:
+                    number_i = index
+                    break
+    if company_i is None:
+        for index in range(len(labels)):
+            if index not in {amount_i, number_i}:
+                company_i = index
+                break
+    return {"company": company_i if company_i is not None else 0, "number": number_i if number_i is not None else 0, "amount": amount_i}
+
+
+def _choose_layout(rows: list) -> dict[str, int]:
+    votes = {_LAYOUT_CLASSIC["amount"]: 0, _LAYOUT_KNO["amount"]: 0}
+    header_maps: list[dict[str, int]] = []
+    for row in rows:
+        values = _pad_row(row)
+        if _row_empty(values) or _is_metadata_row(values):
+            continue
+        header_map = _layout_from_header(values)
+        if header_map is not None and _header_amount(values[header_map["amount"]]):
+            header_maps.append(header_map)
+        inferred = _infer_layout(values)
+        if inferred is None:
+            continue
+        if inferred["amount"] == _LAYOUT_CLASSIC["amount"]:
+            votes[_LAYOUT_CLASSIC["amount"]] += 1
+        else:
+            votes[_LAYOUT_KNO["amount"]] += 1
+    if votes[_LAYOUT_KNO["amount"]] > votes[_LAYOUT_CLASSIC["amount"]]:
+        chosen = dict(_LAYOUT_KNO)
+    elif votes[_LAYOUT_CLASSIC["amount"]] > 0:
+        chosen = dict(_LAYOUT_CLASSIC)
+    else:
+        chosen = dict(_LAYOUT_CLASSIC)
+    if header_maps:
+        best_map = None
+        best_score = -1
+        for candidate in header_maps:
+            score = sum(
+                1
+                for row in rows
+                if not _row_empty(_pad_row(row))
+                and not _is_metadata_row(_pad_row(row))
+                and parse_amount(_pad_row(row)[candidate["amount"]])[2] is None
+            )
+            if score > best_score:
+                best_score = score
+                best_map = candidate
+        if best_map and best_score > 0:
+            chosen = best_map
+    if votes[_LAYOUT_CLASSIC["amount"]] == 0 and votes[_LAYOUT_KNO["amount"]] == 0:
+        raise ValueError("The Excel file has no bill rows with usable amounts.")
+    return chosen
 
 
 def read_workbook(path: Path) -> WorkbookData:
@@ -287,38 +431,33 @@ def read_workbook(path: Path) -> WorkbookData:
     if not rows:
         raise ValueError("The Excel file has no rows.")
 
-    start = 0
+    indices = _choose_layout(rows)
     had_header = False
-    for index, row in enumerate(rows):
-        values = list(row[:3]) if row else []
-        while len(values) < 3:
-            values.append(None)
-        if all(cell is None or str(cell).strip() == "" for cell in values):
-            continue
-        if _header_amount(values[2]):
-            had_header = True
-            start = index + 1
-        else:
-            start = index
-        break
-    else:
-        raise ValueError("The Excel file has no bill rows.")
-
     bills = []
     invalid = []
-    for offset, row in enumerate(rows[start:], start=start + 1):
-        values = list(row[:3]) if row else [None, None, None]
-        while len(values) < 3:
-            values.append(None)
-        company = cell_text(values[0])
-        number = cell_text(values[1])
-        if company == "" and number == "" and (values[2] is None or str(values[2]).strip() == ""):
+    for offset, row in enumerate(rows, start=1):
+        values = _pad_row(row, max(indices.values()) + 2)
+        if _row_empty(values) or _is_metadata_row(values):
             continue
-        paise, amount, error = parse_amount(values[2])
+        if _header_amount(values[indices["amount"]]):
+            had_header = True
+            continue
+        company = cell_text(values[indices["company"]])
+        number = cell_text(values[indices["number"]])
+        amount_cell = values[indices["amount"]]
+        if company == "" and number == "" and (amount_cell is None or str(amount_cell).strip() == ""):
+            continue
+        number_label = number.strip().lower()
+        if number_label in {"kno", "bill number", "bill amount"}:
+            had_header = True
+            continue
+        paise, amount, error = parse_amount(amount_cell)
         if error or paise is None or amount is None:
-            invalid.append(InvalidRow(offset, company, number, cell_text(values[2]), error or "Invalid amount"))
+            invalid.append(InvalidRow(offset, company, number, cell_text(amount_cell), error or "Invalid amount"))
             continue
         bills.append(Bill(offset, company, number, paise, amount))
+    if not bills and not invalid:
+        raise ValueError("The Excel file has no bill rows.")
 
     counts = Counter(bill.number for bill in bills if bill.number)
     duplicated = {number for number, count in counts.items() if count > 1}
