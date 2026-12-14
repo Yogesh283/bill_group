@@ -9,12 +9,17 @@ from pathlib import Path
 from openpyxl import Workbook, load_workbook
 
 from AutoCombo import (
+    account_all_group_rows,
+    group_bills,
+    group_stats,
     make_combos,
     next_output_path,
+    parse_group_inputs,
     parse_sizes,
     parse_targets,
     read_workbook,
     validate_solution,
+    write_group_report,
 )
 
 
@@ -27,6 +32,22 @@ def save_rows(path: Path, rows, header=True):
         sheet.append(list(row))
     book.save(path)
     book.close()
+
+
+def save_kno_export(path: Path, rows):
+    book = Workbook()
+    sheet = book.active
+    sheet.append(["Group", "KNO", "Amount", "Description"])
+    sheet.append([None, None, None, None])
+    sheet.append(["Left Out Records:", None, None, None])
+    sheet.append(["KNO", "Amount", "Description", None])
+    for row in rows:
+        sheet.append(list(row))
+    book.save(path)
+    book.close()
+
+
+USER_MATCHING_FILE = Path(r"C:\Users\yogib\Downloads\bill_amount_matching (3).xlsx")
 
 
 class ParseTests(unittest.TestCase):
@@ -44,6 +65,10 @@ class ParseTests(unittest.TestCase):
             parse_sizes("21")
         with self.assertRaises(ValueError):
             parse_targets("-5")
+        with self.assertRaises(ValueError):
+            parse_group_inputs("", "", "20000")
+        with self.assertRaises(ValueError):
+            parse_group_inputs("", "5", "")
 
     def test_output_name_does_not_overwrite_without_permission(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -160,6 +185,122 @@ class ComboTests(unittest.TestCase):
             self.assertEqual(len(result.remaining), 0)
             self.assertEqual(len(result.combos), 20)
             self.assertTrue(all(len(combo.bills) == 4 for combo in result.combos))
+
+
+class GroupingTests(unittest.TestCase):
+    def test_exact_five_bill_groups_keep_every_row(self):
+        rows = [("Alpha", 1000 + index, 4000) for index in range(10)]
+        rows.append(("Beta", 9001, "bad"))
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "groups.xlsx"
+            save_rows(path, rows)
+            original = path.read_bytes()
+            data = read_workbook(path)
+            bill_count, size, target = parse_group_inputs("", "5", "20,000")
+            run = group_bills(data, bill_count, size, target, 10, threading.Event())
+            stats = group_stats(run)
+            self.assertEqual(stats["total"], 11)
+            self.assertEqual(stats["processed"], 10)
+            self.assertEqual(stats["groups"], 2)
+            self.assertEqual(stats["grouped"], 10)
+            self.assertEqual(stats["remaining"], 1)
+            self.assertEqual(stats["grouped"] + stats["remaining"], stats["total"])
+            self.assertTrue(all(len(combo.bills) == 5 for combo in run.combos))
+            self.assertTrue(all(sum(bill.paise for bill in combo.bills) == target for combo in run.combos))
+            self.assertEqual(run.invalid[0].reason, "Amount is not numeric")
+            self.assertTrue(run.optimality_proven)
+            self.assertEqual(account_all_group_rows(run), [])
+            report = Path(folder) / "report.xlsx"
+            write_group_report(report, path.name, run)
+            self.assertEqual(path.read_bytes(), original)
+            saved = load_workbook(report, data_only=True)
+            self.assertEqual(saved["Groups"].max_row, 11)
+            self.assertEqual(saved["Remaining Bills"].max_row, 2)
+            saved.close()
+
+    def test_bill_count_and_single_size_are_enforced(self):
+        rows = [("Co", index + 1, 4000) for index in range(12)]
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "limit.xlsx"
+            save_rows(path, rows, header=False)
+            data = read_workbook(path)
+            run = group_bills(data, 5, 5, 2000000, 10, threading.Event())
+            stats = group_stats(run)
+            self.assertEqual(stats["groups"], 1)
+            self.assertEqual(stats["grouped"], 5)
+            self.assertEqual(len(run.remaining), 7)
+            self.assertTrue(all(run.reasons[bill.row] == "Outside the total bill count" for bill in run.remaining))
+            with self.assertRaises(ValueError):
+                parse_group_inputs("10", "4,5", "20000")
+            with self.assertRaises(ValueError):
+                group_bills(data, 50, 5, 2000000, 5, threading.Event())
+
+    def test_no_valid_combination_leaves_all_bills_remaining(self):
+        rows = [("Vendor", index + 1, 5000) for index in range(6)]
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "none.xlsx"
+            save_rows(path, rows, header=False)
+            data = read_workbook(path)
+            run = group_bills(data, None, 5, 2000000, 10, threading.Event())
+            self.assertEqual(len(run.combos), 0)
+            self.assertEqual(len(run.remaining), 6)
+            self.assertTrue(run.optimality_proven)
+            self.assertEqual(account_all_group_rows(run), [])
+
+    def test_maximum_group_count_with_many_equal_bills(self):
+        rows = [("Vendor", index + 1, 4000) for index in range(15)]
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "many_groups.xlsx"
+            save_rows(path, rows, header=False)
+            data = read_workbook(path)
+            run = group_bills(data, None, 5, 2000000, 20, threading.Event())
+            stats = group_stats(run)
+            self.assertEqual(stats["groups"], 3)
+            self.assertEqual(stats["grouped"], 15)
+            self.assertEqual(stats["remaining"], 0)
+            self.assertTrue(run.optimality_proven)
+            self.assertEqual(account_all_group_rows(run), [])
+
+    def test_kno_export_layout_finds_manual_combo_amounts(self):
+        manual_amounts = {7942, 7941, 2789, 713, 615}
+        filler = [(f"32{i:010d}", 9000 + i, "JDVVNL", None) for i in range(20)]
+        rows = [(f"32042502545{i}", amount, "JDVVNL", None) for i, amount in enumerate(manual_amounts)]
+        rows.extend(filler)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "kno_export.xlsx"
+            save_kno_export(path, rows)
+            original = path.read_bytes()
+            data = read_workbook(path)
+            self.assertEqual(len(data.invalid), 0)
+            self.assertEqual(len(data.bills), len(rows))
+            for amount in manual_amounts:
+                self.assertEqual(sum(1 for bill in data.bills if bill.paise == amount * 100), 1)
+            run = group_bills(data, None, 5, 2_000_000, 15, threading.Event())
+            self.assertGreaterEqual(len(run.combos), 1)
+            manual_found = any(
+                {bill.paise for bill in combo.bills} == {amount * 100 for amount in manual_amounts}
+                for combo in run.combos
+            )
+            self.assertTrue(manual_found)
+            self.assertEqual(path.read_bytes(), original)
+            self.assertEqual(account_all_group_rows(run), [])
+
+    def test_user_matching_workbook_regression(self):
+        if not USER_MATCHING_FILE.exists():
+            self.skipTest("bill_amount_matching (3).xlsx is not on this machine")
+        original = USER_MATCHING_FILE.read_bytes()
+        data = read_workbook(USER_MATCHING_FILE)
+        self.assertEqual(len(data.bills), 250)
+        self.assertEqual(len(data.invalid), 0)
+        manual = {794200, 794100, 278900, 71300, 61500}
+        self.assertTrue(all(any(bill.paise == paise for bill in data.bills) for paise in manual))
+        run = group_bills(data, None, 5, 2_000_000, 40, threading.Event())
+        self.assertGreaterEqual(len(run.combos), 1)
+        self.assertTrue(
+            any(sum(bill.paise for bill in combo.bills) == 2_000_000 and len(combo.bills) == 5 for combo in run.combos)
+        )
+        self.assertEqual(USER_MATCHING_FILE.read_bytes(), original)
+        self.assertEqual(account_all_group_rows(run), [])
 
 
 if __name__ == "__main__":

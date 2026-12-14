@@ -233,6 +233,9 @@ def load_settings() -> dict:
         "bills_per_combo": DEFAULT_SIZES,
         "target_amounts": DEFAULT_TARGETS,
         "time_limit_seconds": DEFAULT_SECONDS,
+        "group_bill_count": "",
+        "group_size": "",
+        "group_target": "",
     }
     path = settings_path()
     if not path.exists():
@@ -247,23 +250,171 @@ def load_settings() -> dict:
     return defaults
 
 
-def save_settings(sizes_text: str, targets_text: str, seconds: int) -> None:
+def save_settings(sizes_text: str, targets_text: str, seconds: int, grouping: dict | None = None) -> None:
+    grouping = grouping or {}
     payload = {
         "bills_per_combo": sizes_text.strip(),
         "target_amounts": targets_text.strip(),
         "time_limit_seconds": int(seconds),
+        "group_bill_count": str(grouping.get("group_bill_count", "")).strip(),
+        "group_size": str(grouping.get("group_size", "")).strip(),
+        "group_target": str(grouping.get("group_target", "")).strip(),
     }
     settings_path().write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
 
 def _header_amount(value) -> bool:
+    """True only for spreadsheet column titles, not invalid amount cells."""
     if value is None or isinstance(value, (int, float, Decimal)) and not isinstance(value, bool):
         return False
     text = str(value).strip()
     if not text or not any(ch.isalpha() for ch in text):
         return False
-    paise, _amount, error = parse_amount(text)
-    return error is not None or paise is None
+    if any(character.isdigit() for character in text):
+        return False
+    lowered = text.lower()
+    header_tokens = (
+        "amount",
+        "bill amount",
+        "total amount",
+        "company name",
+        "company",
+        "department",
+        "description",
+        "bill number",
+        "bill no",
+        "kno",
+        "group",
+    )
+    if lowered in header_tokens or any(token == lowered for token in header_tokens):
+        return True
+    if "amount" in lowered and len(lowered) <= 24:
+        return True
+    return False
+
+
+_LAYOUT_CLASSIC = {"company": 0, "number": 1, "amount": 2}
+_LAYOUT_KNO = {"company": 2, "number": 0, "amount": 1}
+
+
+def _pad_row(row, width: int = 4) -> list:
+    values = list(row) if row else []
+    while len(values) < width:
+        values.append(None)
+    return values
+
+
+def _row_empty(values: list) -> bool:
+    return all(cell is None or str(cell).strip() == "" for cell in values)
+
+
+def _is_metadata_row(values: list) -> bool:
+    label = cell_text(values[0]).strip().lower()
+    if not label:
+        return False
+    markers = ("left out records", "left out bills", "remaining bills", "total remaining", "bill combos", "summary")
+    return any(marker in label for marker in markers)
+
+
+def _looks_like_bill_number(value) -> bool:
+    text = cell_text(value)
+    if not text:
+        return False
+    if text.replace(".", "").isdigit():
+        return True
+    if len(text) >= 4 and sum(character.isdigit() for character in text) >= len(text) - 1:
+        return True
+    return False
+
+
+def _infer_layout(values: list) -> dict[str, int] | None:
+    values = _pad_row(values)
+    _, _, err_amount_c = parse_amount(values[2])
+    _, _, err_amount_b = parse_amount(values[1])
+    if err_amount_c is None:
+        return dict(_LAYOUT_CLASSIC)
+    if err_amount_b is None and _looks_like_bill_number(values[0]):
+        return dict(_LAYOUT_KNO)
+    return None
+
+
+def _layout_from_header(values: list) -> dict[str, int] | None:
+    labels = [cell_text(cell).strip().lower() for cell in _pad_row(values, 8)]
+    if not any(labels):
+        return None
+    amount_i = number_i = company_i = None
+    for index, label in enumerate(labels):
+        if not label:
+            continue
+        if "amount" in label and "total" not in label and "remaining" not in label:
+            amount_i = index if amount_i is None else amount_i
+        if label in {"kno", "bill number", "bill no", "billno"} or "bill number" in label:
+            number_i = index
+        if any(word in label for word in ("company", "department", "description", "vendor")):
+            company_i = index
+    if amount_i is None:
+        return None
+    if number_i is None:
+        for index, label in enumerate(labels):
+            if index != amount_i and label and "amount" not in label and label not in {"group", "description"}:
+                if label in {"kno", "bill number", "bill no"}:
+                    number_i = index
+                    break
+        if number_i is None:
+            for index in range(len(labels)):
+                if index not in {amount_i, company_i}:
+                    number_i = index
+                    break
+    if company_i is None:
+        for index in range(len(labels)):
+            if index not in {amount_i, number_i}:
+                company_i = index
+                break
+    return {"company": company_i if company_i is not None else 0, "number": number_i if number_i is not None else 0, "amount": amount_i}
+
+
+def _choose_layout(rows: list) -> dict[str, int]:
+    votes = {_LAYOUT_CLASSIC["amount"]: 0, _LAYOUT_KNO["amount"]: 0}
+    header_maps: list[dict[str, int]] = []
+    for row in rows:
+        values = _pad_row(row)
+        if _row_empty(values) or _is_metadata_row(values):
+            continue
+        header_map = _layout_from_header(values)
+        if header_map is not None and _header_amount(values[header_map["amount"]]):
+            header_maps.append(header_map)
+        inferred = _infer_layout(values)
+        if inferred is None:
+            continue
+        if inferred["amount"] == _LAYOUT_CLASSIC["amount"]:
+            votes[_LAYOUT_CLASSIC["amount"]] += 1
+        else:
+            votes[_LAYOUT_KNO["amount"]] += 1
+    if votes[_LAYOUT_KNO["amount"]] > votes[_LAYOUT_CLASSIC["amount"]]:
+        chosen = dict(_LAYOUT_KNO)
+    elif votes[_LAYOUT_CLASSIC["amount"]] > 0:
+        chosen = dict(_LAYOUT_CLASSIC)
+    else:
+        chosen = dict(_LAYOUT_CLASSIC)
+    if header_maps:
+        best_map = None
+        best_score = -1
+        for candidate in header_maps:
+            score = sum(
+                1
+                for row in rows
+                if not _row_empty(_pad_row(row))
+                and not _is_metadata_row(_pad_row(row))
+                and parse_amount(_pad_row(row)[candidate["amount"]])[2] is None
+            )
+            if score > best_score:
+                best_score = score
+                best_map = candidate
+        if best_map and best_score > 0:
+            chosen = best_map
+    if votes[_LAYOUT_CLASSIC["amount"]] == 0 and votes[_LAYOUT_KNO["amount"]] == 0:
+        raise ValueError("The Excel file has no bill rows with usable amounts.")
+    return chosen
 
 
 def read_workbook(path: Path) -> WorkbookData:
@@ -280,38 +431,33 @@ def read_workbook(path: Path) -> WorkbookData:
     if not rows:
         raise ValueError("The Excel file has no rows.")
 
-    start = 0
+    indices = _choose_layout(rows)
     had_header = False
-    for index, row in enumerate(rows):
-        values = list(row[:3]) if row else []
-        while len(values) < 3:
-            values.append(None)
-        if all(cell is None or str(cell).strip() == "" for cell in values):
-            continue
-        if _header_amount(values[2]):
-            had_header = True
-            start = index + 1
-        else:
-            start = index
-        break
-    else:
-        raise ValueError("The Excel file has no bill rows.")
-
     bills = []
     invalid = []
-    for offset, row in enumerate(rows[start:], start=start + 1):
-        values = list(row[:3]) if row else [None, None, None]
-        while len(values) < 3:
-            values.append(None)
-        company = cell_text(values[0])
-        number = cell_text(values[1])
-        if company == "" and number == "" and (values[2] is None or str(values[2]).strip() == ""):
+    for offset, row in enumerate(rows, start=1):
+        values = _pad_row(row, max(indices.values()) + 2)
+        if _row_empty(values) or _is_metadata_row(values):
             continue
-        paise, amount, error = parse_amount(values[2])
+        if _header_amount(values[indices["amount"]]):
+            had_header = True
+            continue
+        company = cell_text(values[indices["company"]])
+        number = cell_text(values[indices["number"]])
+        amount_cell = values[indices["amount"]]
+        if company == "" and number == "" and (amount_cell is None or str(amount_cell).strip() == ""):
+            continue
+        number_label = number.strip().lower()
+        if number_label in {"kno", "bill number", "bill amount"}:
+            had_header = True
+            continue
+        paise, amount, error = parse_amount(amount_cell)
         if error or paise is None or amount is None:
-            invalid.append(InvalidRow(offset, company, number, cell_text(values[2]), error or "Invalid amount"))
+            invalid.append(InvalidRow(offset, company, number, cell_text(amount_cell), error or "Invalid amount"))
             continue
         bills.append(Bill(offset, company, number, paise, amount))
+    if not bills and not invalid:
+        raise ValueError("The Excel file has no bill rows.")
 
     counts = Counter(bill.number for bill in bills if bill.number)
     duplicated = {number for number, count in counts.items() if count > 1}
@@ -893,6 +1039,423 @@ def _write_summary(sheet, source_name: str, data: WorkbookData, result: SearchRe
     sheet.print_title_rows = "1:1"
 
 
+GROUP_EXACT_MAX_BILLS = 28
+
+
+@dataclass
+class GroupRun:
+    bills: list[Bill]
+    invalid: list[InvalidRow]
+    combos: list[Combo]
+    remaining: list[Bill]
+    reasons: dict[int, str]
+    note: str
+    processed: int
+    cancelled: bool = False
+    optimality_proven: bool = False
+
+
+def parse_group_inputs(count_text: str, size_text: str, target_text: str) -> tuple[int | None, int, int]:
+    raw_count = "" if count_text is None else str(count_text).strip()
+    bill_count = None
+    if raw_count:
+        if not raw_count.isdigit() or int(raw_count) < 1:
+            raise ValueError("Total bill count must be a whole number of at least 1.")
+        bill_count = int(raw_count)
+    if not str(size_text or "").strip():
+        raise ValueError("Enter bills per group (apna bill count). Example: 5")
+    if not str(target_text or "").strip():
+        raise ValueError("Enter target group amount in rupees (apni amount). Example: 20000")
+    sizes = parse_sizes(size_text)
+    if len(sizes) != 1:
+        raise ValueError("Enter only one bills-per-group number. Example: 5")
+    targets = parse_targets(target_text)
+    if len(targets) != 1:
+        raise ValueError("Enter only one target group amount in rupees. Example: 20000")
+    return bill_count, sizes[0], targets[0]
+
+
+def resolve_bill_count(bill_count: int | None, available: int) -> int:
+    if available < 1:
+        raise ValueError("The Excel file has no valid bill amounts.")
+    if bill_count is None:
+        return available
+    if bill_count > available:
+        raise ValueError(f"This file has {available} valid bills. Enter a total bill count up to {available}.")
+    return bill_count
+
+
+def _all_combos_from(pool: list[Bill], k: int, need: int, state: RunState, budget: list[int]) -> list[list[Bill]]:
+    if budget[0] <= 0 or state.expired() or k < 0 or need < 0:
+        return []
+    if k == 0:
+        return [[]] if need == 0 else []
+    if k > len(pool):
+        return []
+    if k == 1:
+        found = []
+        for bill in pool:
+            if bill.paise == need:
+                found.append([bill])
+                budget[0] -= 1
+                if budget[0] <= 0:
+                    break
+        return found
+    if k == 2:
+        found = []
+        for index, left in enumerate(pool):
+            for right in pool[index + 1 :]:
+                if left.paise + right.paise == need:
+                    found.append([left, right])
+                    budget[0] -= 1
+                    if budget[0] <= 0:
+                        return found
+        return found
+    found = []
+    for index, first in enumerate(pool):
+        if first.paise > need:
+            continue
+        for tail in _all_combos_from(pool[index + 1 :], k - 1, need - first.paise, state, budget):
+            found.append([first] + tail)
+            budget[0] -= 1
+            if budget[0] <= 0:
+                return found
+    return found
+
+
+def _combo_with_anchor(available: list[Bill], size: int, target: int, state: RunState, rng: random.Random) -> list[Bill] | None:
+    if not available or state.expired():
+        return None
+    anchor = available[0]
+    if size == 1:
+        return [anchor] if anchor.paise == target else None
+    need = target - anchor.paise
+    if need < 0:
+        return None
+    tail, _finished = search_one(available[1:], need, size - 1, state, rng)
+    if tail and len(tail) == size - 1 and sum(bill.paise for bill in tail) == need:
+        return [anchor] + tail
+    return None
+
+
+def _combo_choices_with_anchor(available: list[Bill], size: int, target: int, state: RunState, rng: random.Random, limit: int = 8) -> list[list[Bill]]:
+    choices: list[list[Bill]] = []
+    seen: set[tuple[int, ...]] = set()
+    for attempt in range(limit):
+        if state.expired():
+            break
+        rng.seed(17 + attempt * 91)
+        group = _combo_with_anchor(available, size, target, state, rng)
+        if not group:
+            continue
+        key = tuple(sorted(bill.row for bill in group))
+        if key in seen:
+            continue
+        seen.add(key)
+        choices.append(group)
+    remaining = _all_combos_from(available[1:], size - 1, target - available[0].paise, state, [12])
+    anchor = available[0]
+    for tail in remaining:
+        key = tuple(sorted(bill.row for bill in [anchor] + tail))
+        if key in seen:
+            continue
+        seen.add(key)
+        choices.append([anchor] + tail)
+        if len(choices) >= limit:
+            break
+    return choices
+
+
+def _finish_group_combos(raw_groups: list[list[Bill]], target_paise: int) -> list[Combo]:
+    combos = []
+    for index, bills in enumerate(raw_groups, start=1):
+        ordered = sorted(bills, key=lambda bill: bill.row)
+        combos.append(Combo(ordered, target_paise, number=index))
+    combos.sort(key=lambda combo: min(bill.row for bill in combo.bills))
+    for index, combo in enumerate(combos, start=1):
+        combo.number = index
+    return combos
+
+
+def _max_groups_exact(pool: list[Bill], size: int, target: int, state: RunState) -> tuple[list[Combo], list[Bill], bool]:
+    best_groups: list[list[Bill]] = []
+    best_count = 0
+    rng = random.Random()
+
+    def upper_bound(available: list[Bill], chosen: int) -> int:
+        return chosen + len(available) // size
+
+    def recurse(available: list[Bill], chosen: list[list[Bill]]) -> None:
+        nonlocal best_groups, best_count
+        if state.expired():
+            return
+        if upper_bound(available, len(chosen)) < best_count:
+            return
+        if len(chosen) > best_count:
+            best_count = len(chosen)
+            best_groups = [list(group) for group in chosen]
+        if len(available) < size:
+            return
+        recurse(available[1:], chosen)
+        if state.expired():
+            return
+        for group in _combo_choices_with_anchor(available, size, target, state, rng):
+            if state.expired():
+                return
+            used = {bill.row for bill in group}
+            next_pool = [bill for bill in available if bill.row not in used]
+            recurse(next_pool, chosen + [group])
+
+    recurse(list(pool), [])
+    used = {bill.row for group in best_groups for bill in group}
+    remaining = [bill for bill in pool if bill.row not in used]
+    return _finish_group_combos(best_groups, target), remaining, not state.expired()
+
+
+def _search_grouping(pool: list[Bill], size: int, target: int, time_limit: float, cancel: threading.Event, progress) -> tuple[list[Combo], list[Bill], bool, bool, str]:
+    started = time.perf_counter()
+    limit = max(1.0, float(time_limit))
+    state = RunState(started + limit, cancel, progress, started, limit)
+    if len(pool) <= GROUP_EXACT_MAX_BILLS:
+        state.report("Searching every valid group to maximize the group count")
+        combos, remaining, proven = _max_groups_exact(pool, size, target, state)
+        if cancel.is_set():
+            return combos, remaining, False, True, "Cancelled."
+        if proven:
+            return combos, remaining, True, False, f"Maximum number of groups proven ({len(combos)})."
+        return combos, remaining, False, False, "Best result found within the time limit. Maximum number of groups is not proven."
+
+    state.report("Searching with the configured time limit")
+    subset = WorkbookData(pool, [], "", False)
+    result = make_combos(subset, [size], [target], time_limit, cancel, progress)
+    combos, remaining = result.combos, result.remaining
+    if result.cancelled:
+        return combos, remaining, False, True, "Cancelled."
+    if result.all_bills_used and pool:
+        return combos, remaining, True, False, f"All selected bills were grouped ({len(combos)} groups). Maximum number of groups is proven."
+    timed_out = time.perf_counter() >= state.deadline
+    if timed_out or "time limit" in result.note.lower():
+        return combos, remaining, False, False, "Best result found within the time limit. Maximum number of groups is not proven."
+    rng = random.Random()
+    extra, exhaustive = search_one(remaining, target, size, state, rng)
+    if exhaustive and extra is None and remaining and len(remaining) >= size:
+        return combos, remaining, False, False, (
+            "No additional exact group exists in the remaining bills, but maximum number of groups is not proven."
+        )
+    return combos, remaining, False, False, "Best result found within the time limit. Maximum number of groups is not proven."
+
+
+def account_all_group_rows(run: GroupRun) -> list[str]:
+    errors = []
+    grouped_rows = [bill.row for combo in run.combos for bill in combo.bills]
+    remaining_rows = [bill.row for bill in run.remaining]
+    invalid_rows = [row.row for row in run.invalid]
+    if len(grouped_rows) != len(set(grouped_rows)):
+        errors.append("A Bill ID appears in more than one group.")
+    if set(grouped_rows) & set(remaining_rows):
+        errors.append("A Bill ID is both grouped and remaining.")
+    expected = {bill.row for bill in run.bills} | set(invalid_rows)
+    if set(grouped_rows) | set(remaining_rows) | set(invalid_rows) != expected:
+        errors.append("Some original Bill IDs are missing from the grouping result.")
+    if len(grouped_rows) + len(remaining_rows) + len(invalid_rows) != len(run.bills) + len(run.invalid):
+        errors.append("Grouped plus remaining plus invalid rows does not equal total bills received.")
+    return errors
+
+
+def group_stats(run: GroupRun) -> dict:
+    grouped = sum(len(combo.bills) for combo in run.combos)
+    total = len(run.bills) + len(run.invalid)
+    remaining = len(run.remaining) + len(run.invalid)
+    if grouped + remaining != total:
+        raise ValueError("Grouped bills plus remaining bills do not equal the bills received.")
+    used_rows = [bill.row for combo in run.combos for bill in combo.bills]
+    if len(used_rows) != len(set(used_rows)):
+        raise ValueError("A bill was used in more than one group.")
+    remain_rows = {bill.row for bill in run.remaining}
+    if remain_rows & set(used_rows):
+        raise ValueError("A bill is both grouped and remaining.")
+    if remain_rows | set(used_rows) != {bill.row for bill in run.bills}:
+        raise ValueError("A bill is missing from groups and remaining bills.")
+    used_amount = sum(combo.target_paise for combo in run.combos)
+    remain_amount = sum(bill.paise for bill in run.remaining)
+    if used_amount + remain_amount != sum(bill.paise for bill in run.bills):
+        raise ValueError("Utilized amount plus remaining amount does not equal the input amount.")
+    return {
+        "total": total,
+        "processed": run.processed,
+        "groups": len(run.combos),
+        "grouped": grouped,
+        "remaining": remaining,
+        "remaining_amount": remain_amount,
+    }
+
+
+def group_bills(data: WorkbookData, bill_count: int | None, size: int, target_paise: int, time_limit: float, cancel: threading.Event | None = None, progress=None) -> GroupRun:
+    cancel = cancel or threading.Event()
+    count = resolve_bill_count(bill_count, len(data.bills))
+    eligible = list(data.bills[:count])
+    held = list(data.bills[count:])
+    combos, left, proven, cancelled, note = _search_grouping(eligible, size, target_paise, time_limit, cancel or threading.Event(), progress)
+    subset = WorkbookData(eligible, [], data.sheet_name, data.had_header)
+    if not cancelled:
+        result = SearchResult(combos, left, [], data.had_header, data.sheet_name, note, len(left) == 0 and bool(eligible), cancelled)
+        errors = validate_solution(subset, result, [size], {target_paise})
+        if errors:
+            raise ValueError("Grouping failed validation and was not shown.\n" + "\n".join(errors))
+    reasons = {}
+    for bill in left:
+        if bill.paise > target_paise:
+            reasons[bill.row] = "Amount is above the target group amount"
+        else:
+            reasons[bill.row] = f"No exact group of {size} bills equals the target amount"
+    for bill in held:
+        reasons[bill.row] = "Outside the total bill count"
+    remaining = sorted(list(left) + held, key=lambda bill: bill.row)
+    run = GroupRun(
+        list(data.bills),
+        list(data.invalid),
+        combos,
+        remaining,
+        reasons,
+        note,
+        count,
+        cancelled,
+        proven,
+    )
+    if not run.cancelled:
+        group_stats(run)
+        accounting = account_all_group_rows(run)
+        if accounting:
+            raise ValueError("Grouping failed validation and was not shown.\n" + "\n".join(accounting))
+    return run
+
+
+def format_rupees(paise: int) -> str:
+    amount = paise_to_rupees(paise)
+    return f"₹{amount:,.2f}"
+
+
+def next_named_path(source: Path, suffix: str, overwrite: bool) -> Path:
+    primary = source.with_name(f"{source.stem}{suffix}.xlsx")
+    if primary.resolve() == source.resolve():
+        raise ValueError("Refusing to overwrite the original Excel file.")
+    if overwrite or not primary.exists():
+        return primary
+    number = 2
+    while True:
+        candidate = source.with_name(f"{source.stem}{suffix}_{number}.xlsx")
+        if candidate.resolve() == source.resolve():
+            raise ValueError("Refusing to overwrite the original Excel file.")
+        if not candidate.exists():
+            return candidate
+        number += 1
+
+
+def _sheet_setup(sheet, headers: list[str], widths: dict) -> None:
+    sheet.append(headers)
+    for cell in sheet[1]:
+        _style_header(cell)
+    sheet.row_dimensions[1].height = 22
+    sheet.freeze_panes = "A2"
+    sheet.auto_filter.ref = f"A1:{get_column_letter(len(headers))}1"
+    _apply_widths(sheet, widths)
+    sheet.page_setup.orientation = "landscape"
+    sheet.page_setup.fitToPage = True
+    sheet.page_setup.fitToWidth = 1
+    sheet.page_setup.fitToHeight = 0
+    sheet.page_setup.paperSize = sheet.PAPERSIZE_A4
+    sheet.page_setup.horizontalCentered = True
+    sheet.print_title_rows = "1:1"
+    sheet.page_setup.horizontalCentered = True
+    sheet.sheet_properties.pageSetUpPr.fitToPage = True
+    sheet.oddHeader.left.text = "Bill Grouping Report"
+    footer = "Exact groups only. Original bill file was not changed."
+    sheet.oddFooter.left.text = footer
+
+
+def _write_group_rows(sheet, run: GroupRun) -> None:
+    for combo in run.combos:
+        bills = sorted(combo.bills, key=lambda bill: bill.row)
+        total = paise_to_rupees(combo.target_paise)
+        for index, bill in enumerate(bills):
+            group_label = combo.number if index == 0 else ""
+            group_total = total if index == len(bills) - 1 else None
+            sheet.append([group_label, bill.row, safe_text(bill.number), safe_text(bill.company), bill.amount, group_total, "Exact" if index == len(bills) - 1 else ""])
+            sheet.cell(sheet.max_row, 5).number_format = "#,##0.00"
+            if group_total is not None:
+                cell = sheet.cell(sheet.max_row, 6)
+                cell.number_format = '"₹"#,##0.00'
+                cell.font = Font(name="Calibri", bold=True, color="1F4E79", size=12)
+
+
+def _write_remaining_rows(sheet, run: GroupRun) -> None:
+    for bill in run.remaining:
+        sheet.append([bill.row, safe_text(bill.number), safe_text(bill.company), bill.amount, run.reasons.get(bill.row, "")])
+        sheet.cell(sheet.max_row, 4).number_format = "#,##0.00"
+    for row in run.invalid:
+        sheet.append([row.row, safe_text(row.number), safe_text(row.company), row.raw, row.reason])
+
+
+def write_groups_file(path: Path, source_name: str, run: GroupRun) -> None:
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "Groups"
+    _sheet_setup(sheet, ["Group Number", "Bill ID", "Bill Number", "Department / Company", "Bill Amount", "Group Total", "Group Status"], {"A": 16, "B": 12, "C": 18, "D": 28, "E": 16, "F": 16, "G": 14})
+    _write_group_rows(sheet, run)
+    summary = book.create_sheet("Summary")
+    stats = group_stats(run)
+    summary.append(["Source file", source_name])
+    summary.append(["Total bills", stats["total"]])
+    summary.append(["Bills processed", stats["processed"]])
+    summary.append(["Total groups", stats["groups"]])
+    summary.append(["Grouped bills", stats["grouped"]])
+    summary.append(["Remaining bills", stats["remaining"]])
+    summary.append(["Remaining amount", paise_to_rupees(stats["remaining_amount"])])
+    summary["B7"].number_format = "#,##0.00"
+    book.save(path)
+    book.close()
+
+
+def write_remaining_file(path: Path, run: GroupRun) -> None:
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "Remaining Bills"
+    _sheet_setup(sheet, ["Bill ID", "Bill Number", "Department / Company", "Bill Amount", "Reason Not Grouped"], {"A": 12, "B": 18, "C": 28, "D": 16, "E": 52})
+    _write_remaining_rows(sheet, run)
+    book.save(path)
+    book.close()
+
+
+def write_group_report(path: Path, source_name: str, run: GroupRun) -> None:
+    book = Workbook()
+    groups = book.active
+    groups.title = "Groups"
+    _sheet_setup(groups, ["Group Number", "Bill ID", "Bill Number", "Department / Company", "Bill Amount", "Group Total", "Group Status"], {"A": 16, "B": 12, "C": 18, "D": 28, "E": 16, "F": 16, "G": 14})
+    _write_group_rows(groups, run)
+    remaining = book.create_sheet("Remaining Bills")
+    _sheet_setup(remaining, ["Bill ID", "Bill Number", "Department / Company", "Bill Amount", "Reason Not Grouped"], {"A": 12, "B": 18, "C": 28, "D": 16, "E": 52})
+    _write_remaining_rows(remaining, run)
+    summary = book.create_sheet("Summary")
+    stats = group_stats(run)
+    rows = [
+        ("Source file", source_name),
+        ("Total bills", stats["total"]),
+        ("Bills processed", stats["processed"]),
+        ("Total groups", stats["groups"]),
+        ("Grouped bills", stats["grouped"]),
+        ("Remaining bills", stats["remaining"]),
+        ("Remaining amount", paise_to_rupees(stats["remaining_amount"])),
+        ("Note", run.note),
+    ]
+    for label, value in rows:
+        summary.append([label, value])
+    summary["B7"].number_format = "#,##0.00"
+    summary.column_dimensions["A"].width = 24
+    summary.column_dimensions["B"].width = 72
+    book.save(path)
+    book.close()
+
+
 def build_output(source: Path, sizes: list[int], targets: list[int], seconds: float, overwrite: bool, cancel: threading.Event, progress) -> tuple[Path, SearchResult]:
     before = source.read_bytes()
     data = read_workbook(source)
@@ -918,15 +1481,22 @@ class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title(APP_TITLE)
-        self.geometry("760x560")
-        self.minsize(680, 500)
+        self.geometry("1080x780")
+        self.minsize(920, 640)
         self.configure(bg="#F4F7FB")
         settings = load_settings()
         self.file_path = tk.StringVar(value="No file selected")
         self.selected: Path | None = None
         self.output_path: Path | None = None
+        self.group_result: GroupRun | None = None
         self.sizes_var = tk.StringVar(value=str(settings.get("bills_per_combo", DEFAULT_SIZES)))
         self.targets_var = tk.StringVar(value=str(settings.get("target_amounts", DEFAULT_TARGETS)))
+        self.bill_count_var = tk.StringVar(value=str(settings.get("group_bill_count", "")))
+        self.group_size_var = tk.StringVar(value=str(settings.get("group_size", "")))
+        self.group_target_var = tk.StringVar(value=str(settings.get("group_target", "")))
+        self.search_var = tk.StringVar()
+        self.company_var = tk.StringVar(value="All")
+        self.group_no_var = tk.StringVar(value="All")
         try:
             seconds = int(settings.get("time_limit_seconds", DEFAULT_SECONDS))
         except (TypeError, ValueError):
@@ -945,22 +1515,32 @@ class App(tk.Tk):
         tk.Label(header, text=APP_TITLE, bg="#1F4E79", fg="white", font=("Segoe UI", 16, "bold")).pack(anchor="w", padx=16, pady=(12, 0))
         tk.Label(
             header,
-            text="Exact offline bill combinations. The original Excel file is never changed.",
+            text="Exact offline bill grouping. The original Excel file is never changed.",
             bg="#1F4E79",
             fg="#D6E3F0",
             font=("Segoe UI", 9),
         ).pack(anchor="w", padx=16, pady=(0, 12))
 
-        body = tk.Frame(self, bg="#F4F7FB")
-        body.pack(fill="both", expand=True, padx=16, pady=12)
+        file_row = tk.Frame(self, bg="#F4F7FB")
+        file_row.pack(fill="x", padx=16, pady=(10, 4))
+        ttk.Button(file_row, text="Select Excel File", command=self._choose_file).pack(side="left")
+        tk.Label(file_row, textvariable=self.file_path, bg="#F4F7FB", fg="#333333", anchor="w", font=("Segoe UI", 9)).pack(side="left", padx=10)
+
+        notebook = ttk.Notebook(self)
+        notebook.pack(fill="both", expand=True, padx=12, pady=(0, 12))
+        combo = tk.Frame(notebook, bg="#F4F7FB")
+        group = tk.Frame(notebook, bg="#F4F7FB")
+        notebook.add(group, text="Bill Grouping")
+        notebook.add(combo, text="Combo Maker")
+        self._build_grouping(group)
+        self._build_combo(combo)
+        notebook.select(group)
+
+    def _build_combo(self, body: tk.Frame) -> None:
+        body.configure(padx=8, pady=8)
         self._field(body, "Enter Bills Per Combo", self.sizes_var, "Type the bill count. 5 means every combo has exactly 5 bills. 4,5 means 4 bills first, then 5 only if 4 cannot match.")
         self._field(body, "Target Combo Amounts", self.targets_var, "Example: 25000,20000,15000,10000,5000. Amounts are in rupees.")
         self._field(body, "Time Limit (seconds)", self.seconds_var, "The best exact result found before this limit is saved. 1 to 600.")
-
-        file_row = tk.Frame(body, bg="#F4F7FB")
-        file_row.pack(fill="x", pady=(8, 4))
-        ttk.Button(file_row, text="Select Excel File", command=self._choose_file).pack(side="left")
-        tk.Label(file_row, textvariable=self.file_path, bg="#F4F7FB", fg="#333333", anchor="w", font=("Segoe UI", 9)).pack(side="left", padx=10)
 
         actions = tk.Frame(body, bg="#F4F7FB")
         actions.pack(fill="x", pady=8)
@@ -983,7 +1563,7 @@ class App(tk.Tk):
 
         self.progress = ttk.Progressbar(body, mode="determinate", maximum=100)
         self.progress.pack(fill="x", pady=(8, 4))
-        tk.Label(body, textvariable=self.status_var, bg="#F4F7FB", fg="#1A1A1A", justify="left", anchor="w", wraplength=700, font=("Segoe UI", 9)).pack(fill="x")
+        tk.Label(body, textvariable=self.status_var, bg="#F4F7FB", fg="#1A1A1A", justify="left", anchor="w", wraplength=980, font=("Segoe UI", 9)).pack(fill="x")
 
         outputs = tk.Frame(body, bg="#F4F7FB")
         outputs.pack(fill="x", pady=12)
@@ -991,6 +1571,108 @@ class App(tk.Tk):
         self.open_file_button.pack(side="left")
         self.open_folder_button = ttk.Button(outputs, text="Open Output Folder", command=self._open_folder, state="disabled")
         self.open_folder_button.pack(side="left", padx=8)
+
+    def _build_grouping(self, body: tk.Frame) -> None:
+        inputs = tk.Frame(body, bg="#F4F7FB")
+        inputs.pack(fill="x", padx=8, pady=(8, 4))
+        self._inline(inputs, "Total Bill Count (optional)", self.bill_count_var, 12)
+        self._inline(inputs, "Bills Per Group", self.group_size_var, 8)
+        self._inline(inputs, "Target Group Amount (₹)", self.group_target_var, 14)
+        self._inline(inputs, "Time Limit (seconds)", self.seconds_var, 8)
+        tk.Label(
+            body,
+            text="Apna bill count aur apni target amount khud likhein. Khali Total Bill Count = Excel ki saari valid bills. "
+            "Jitna Bills Per Group likhenge, har group mein utne hi bill honge aur unka sum Target Group Amount ke barabar hona chahiye.",
+            bg="#F4F7FB",
+            fg="#667085",
+            anchor="w",
+            wraplength=1000,
+            font=("Segoe UI", 8),
+        ).pack(fill="x", padx=8)
+
+        actions = tk.Frame(body, bg="#F4F7FB")
+        actions.pack(fill="x", padx=8, pady=6)
+        self.generate_button = tk.Button(
+            actions,
+            text="Generate Groups",
+            command=self._start_groups,
+            bg="#1F4E79",
+            fg="white",
+            activebackground="#163A5F",
+            activeforeground="white",
+            relief="flat",
+            padx=16,
+            pady=6,
+            font=("Segoe UI", 11, "bold"),
+        )
+        self.generate_button.pack(side="left")
+        self.group_cancel_button = ttk.Button(actions, text="Cancel", command=self._cancel, state="disabled")
+        self.group_cancel_button.pack(side="left", padx=8)
+        self.group_progress = ttk.Progressbar(actions, mode="determinate", maximum=100)
+        self.group_progress.pack(side="left", fill="x", expand=True, padx=(8, 0))
+
+        self.group_status = tk.StringVar(value="Select an Excel file, then click Generate Groups.")
+        tk.Label(body, textvariable=self.group_status, bg="#F4F7FB", fg="#1A1A1A", anchor="w", justify="left", wraplength=1000, font=("Segoe UI", 9)).pack(fill="x", padx=8)
+
+        filters = tk.Frame(body, bg="#F4F7FB")
+        filters.pack(fill="x", padx=8, pady=4)
+        tk.Label(filters, text="Bill Number", bg="#F4F7FB", fg="#1F4E79", font=("Segoe UI", 8, "bold")).pack(side="left")
+        search = ttk.Entry(filters, textvariable=self.search_var, width=18)
+        search.pack(side="left", padx=(4, 10))
+        search.bind("<KeyRelease>", lambda _event: self._show_groups())
+        tk.Label(filters, text="Department / Company", bg="#F4F7FB", fg="#1F4E79", font=("Segoe UI", 8, "bold")).pack(side="left")
+        self.company_filter = ttk.Combobox(filters, textvariable=self.company_var, state="readonly", width=24, values=["All"])
+        self.company_filter.pack(side="left", padx=(4, 10))
+        self.company_filter.bind("<<ComboboxSelected>>", lambda _event: self._show_groups())
+        tk.Label(filters, text="Group Number", bg="#F4F7FB", fg="#1F4E79", font=("Segoe UI", 8, "bold")).pack(side="left")
+        self.group_filter = ttk.Combobox(filters, textvariable=self.group_no_var, state="readonly", width=10, values=["All"])
+        self.group_filter.pack(side="left", padx=(4, 10))
+        self.group_filter.bind("<<ComboboxSelected>>", lambda _event: self._show_groups())
+
+        tk.Label(
+            body,
+            text="Upar groups (Group 1, Group 2, …), neeche bache hue bills",
+            bg="#F4F7FB",
+            fg="#1F4E79",
+            font=("Segoe UI", 9, "bold"),
+        ).pack(anchor="w", padx=8)
+        result_columns = ("group", "bill_id", "number", "company", "amount", "group_total", "note")
+        self.results_tree = self._tree(
+            body,
+            result_columns,
+            ("Group", "Bill ID", "Bill Number", "Department / Company", "Bill Amount", "Group Total", "Note"),
+            14,
+        )
+
+        outputs = tk.Frame(body, bg="#F4F7FB")
+        outputs.pack(fill="x", padx=8, pady=8)
+        self.export_groups_button = ttk.Button(outputs, text="Export Groups", command=self._export_groups, state="disabled")
+        self.export_groups_button.pack(side="left")
+        self.export_remaining_button = ttk.Button(outputs, text="Export Remaining", command=self._export_remaining, state="disabled")
+        self.export_remaining_button.pack(side="left", padx=8)
+        self.print_button = ttk.Button(outputs, text="Print Group Report", command=self._print_report, state="disabled")
+        self.print_button.pack(side="left")
+        self.reset_button = ttk.Button(outputs, text="Reset", command=self._reset_groups, state="disabled")
+        self.reset_button.pack(side="left", padx=8)
+
+    def _inline(self, parent, label: str, variable: tk.StringVar, width: int) -> None:
+        frame = tk.Frame(parent, bg="#F4F7FB")
+        frame.pack(side="left", fill="x", expand=True, padx=(0, 8))
+        tk.Label(frame, text=label, bg="#F4F7FB", fg="#1F4E79", font=("Segoe UI", 8, "bold")).pack(anchor="w")
+        ttk.Entry(frame, textvariable=variable, width=width).pack(fill="x", pady=2)
+
+    def _tree(self, parent, columns: tuple[str, ...], headings: tuple[str, ...], height: int) -> ttk.Treeview:
+        frame = tk.Frame(parent, bg="#F4F7FB")
+        frame.pack(fill="both", expand=True, padx=8, pady=2)
+        tree = ttk.Treeview(frame, columns=columns, show="headings", height=height)
+        for column, heading in zip(columns, headings):
+            tree.heading(column, text=heading)
+            tree.column(column, width=120, anchor="w")
+        scroll = ttk.Scrollbar(frame, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=scroll.set)
+        tree.pack(side="left", fill="both", expand=True)
+        scroll.pack(side="right", fill="y")
+        return tree
 
     def _field(self, parent, label: str, variable: tk.StringVar, hint: str) -> None:
         frame = tk.Frame(parent, bg="#F4F7FB")
@@ -1011,7 +1693,16 @@ class App(tk.Tk):
             seconds = int(self.seconds_var.get().strip())
         except ValueError:
             seconds = DEFAULT_SECONDS
-        save_settings(self.sizes_var.get(), self.targets_var.get(), seconds)
+        save_settings(
+            self.sizes_var.get(),
+            self.targets_var.get(),
+            seconds,
+            {
+                "group_bill_count": self.bill_count_var.get(),
+                "group_size": self.group_size_var.get(),
+                "group_target": self.group_target_var.get(),
+            },
+        )
 
     def _start(self) -> None:
         if self.worker and self.worker.is_alive():
@@ -1042,8 +1733,7 @@ class App(tk.Tk):
         self.cancel_event = threading.Event()
         self.progress["value"] = 0
         self.status_var.set("Reading the Excel file...")
-        self.make_button.configure(state="disabled")
-        self.cancel_button.configure(state="normal")
+        self._busy(True)
         self.open_file_button.configure(state="disabled")
         self.open_folder_button.configure(state="disabled")
 
@@ -1103,6 +1793,27 @@ class App(tk.Tk):
                     self._idle()
                     messagebox.showerror(APP_TITLE, event[1])
                     return
+                elif kind == "gprogress":
+                    self.group_progress["value"] = max(0, min(100, int(event[1] * 100)))
+                    self.group_status.set(event[2])
+                elif kind == "gdone":
+                    self.group_result = event[1]
+                    self.group_progress["value"] = 100
+                    self._apply_stats(event[1])
+                    self._show_groups()
+                    self._idle()
+                    return
+                elif kind == "gcancelled":
+                    self.group_progress["value"] = 0
+                    self.group_status.set("Cancelled. No groups were shown.")
+                    self._idle()
+                    return
+                elif kind == "gerror":
+                    self.group_progress["value"] = 0
+                    self.group_status.set("Groups were not created.")
+                    self._idle()
+                    messagebox.showerror(APP_TITLE, event[1])
+                    return
         except queue.Empty:
             pass
         if self.worker and self.worker.is_alive():
@@ -1110,9 +1821,233 @@ class App(tk.Tk):
         else:
             self._idle()
 
+    def _busy(self, busy: bool) -> None:
+        state = "disabled" if busy else "normal"
+        self.make_button.configure(state=state)
+        self.generate_button.configure(state=state)
+        self.cancel_button.configure(state="normal" if busy else "disabled")
+        self.group_cancel_button.configure(state="normal" if busy else "disabled")
+
     def _idle(self) -> None:
-        self.make_button.configure(state="normal")
-        self.cancel_button.configure(state="disabled")
+        self._busy(False)
+
+    def _start_groups(self) -> None:
+        if self.worker and self.worker.is_alive():
+            return
+        if self.selected is None or not self.selected.exists():
+            messagebox.showwarning(APP_TITLE, "Select an Excel .xlsx file first.")
+            return
+        if self.group_result is not None:
+            if not messagebox.askyesno(APP_TITLE, "Replace the groups on screen and generate again?"):
+                return
+        try:
+            bill_count, size, target = parse_group_inputs(self.bill_count_var.get(), self.group_size_var.get(), self.group_target_var.get())
+            seconds = int(self.seconds_var.get().strip())
+            if seconds < 1 or seconds > 600:
+                raise ValueError("Time limit must be from 1 to 600 seconds.")
+        except ValueError as exc:
+            messagebox.showerror(APP_TITLE, str(exc))
+            return
+        self._remember()
+        source = self.selected
+        self.cancel_event = threading.Event()
+        self.group_progress["value"] = 0
+        self.group_status.set("Reading bills from the Excel file...")
+        self._busy(True)
+
+        def worker() -> None:
+            try:
+                before = source.read_bytes()
+                data = read_workbook(source)
+                count = resolve_bill_count(bill_count, len(data.bills))
+                run = group_bills(
+                    data,
+                    count,
+                    size,
+                    target,
+                    seconds,
+                    self.cancel_event,
+                    lambda fraction, message: self.events.put(("gprogress", fraction, message)),
+                )
+                if source.read_bytes() != before:
+                    raise ValueError("The original Excel file was modified.")
+                if run.cancelled:
+                    self.events.put(("gcancelled",))
+                else:
+                    self.events.put(("gdone", run))
+            except Exception as exc:
+                self.events.put(("gerror", str(exc)))
+
+        self.worker = threading.Thread(target=worker, daemon=True)
+        self.worker.start()
+        self.after(100, self._poll)
+
+    def _apply_stats(self, run: GroupRun) -> None:
+        proof = "Maximum groups proven." if run.optimality_proven else "Maximum groups not proven."
+        self.group_status.set(f"{len(run.combos)} groups ready. {proof}")
+
+    def _row_visible(self, number: str, company: str, group_number: str) -> bool:
+        query = self.search_var.get().strip().lower()
+        if query and query not in number.lower():
+            return False
+        chosen_company = self.company_var.get()
+        if chosen_company not in ("", "All") and company != chosen_company:
+            return False
+        chosen_group = self.group_no_var.get()
+        if chosen_group not in ("", "All") and group_number != chosen_group:
+            return False
+        return True
+
+    def _show_groups(self) -> None:
+        run = self.group_result
+        self.results_tree.delete(*self.results_tree.get_children())
+        if run is None:
+            return
+        companies = sorted({bill.company for bill in run.bills} | {row.company for row in run.invalid})
+        self.company_filter.configure(values=["All"] + companies)
+        self.group_filter.configure(values=["All"] + [str(combo.number) for combo in run.combos])
+        for combo in sorted(run.combos, key=lambda item: item.number):
+            bills = sorted(combo.bills, key=lambda bill: bill.row)
+            visible = [bill for bill in bills if self._row_visible(bill.number, bill.company, str(combo.number))]
+            if not visible:
+                continue
+            group_total = format_rupees(combo.target_paise)
+            for index, bill in enumerate(visible):
+                group_label = f"Group {combo.number}" if index == 0 else ""
+                total_cell = group_total if index == len(visible) - 1 else ""
+                self.results_tree.insert(
+                    "",
+                    "end",
+                    values=(group_label, bill.row, bill.number, bill.company, format_rupees(bill.paise), total_cell, ""),
+                )
+        remaining_label_used = False
+        for bill in sorted(run.remaining, key=lambda item: item.row):
+            if not self._row_visible(bill.number, bill.company, ""):
+                continue
+            label = "Remaining" if not remaining_label_used else ""
+            remaining_label_used = True
+            self.results_tree.insert(
+                "",
+                "end",
+                values=(
+                    label,
+                    bill.row,
+                    bill.number,
+                    bill.company,
+                    format_rupees(bill.paise),
+                    "",
+                    run.reasons.get(bill.row, ""),
+                ),
+            )
+        for row in run.invalid:
+            if not self._row_visible(row.number, row.company, ""):
+                continue
+            label = "Remaining" if not remaining_label_used else ""
+            remaining_label_used = True
+            self.results_tree.insert(
+                "",
+                "end",
+                values=(label, row.row, row.number, row.company, row.raw, "", row.reason),
+            )
+        state = "normal" if run.combos or run.remaining or run.invalid else "disabled"
+        self.export_groups_button.configure(state="normal" if run.combos else "disabled")
+        self.export_remaining_button.configure(state="normal" if run.remaining or run.invalid else "disabled")
+        self.print_button.configure(state=state)
+        self.reset_button.configure(state="normal")
+
+    def _ask_output(self, suffix: str) -> Path | None:
+        if self.selected is None:
+            return None
+        primary = self.selected.with_name(f"{self.selected.stem}{suffix}.xlsx")
+        overwrite = False
+        if primary.exists():
+            answer = messagebox.askyesnocancel(
+                APP_TITLE,
+                f"{primary.name} already exists.\n\nYes: overwrite that file\nNo: save a new numbered file\nCancel: do not continue",
+            )
+            if answer is None:
+                return None
+            overwrite = bool(answer)
+        destination = next_named_path(self.selected, suffix, overwrite)
+        if destination.resolve() == self.selected.resolve():
+            messagebox.showerror(APP_TITLE, "Refusing to overwrite the original Excel file.")
+            return None
+        return destination
+
+    def _export_groups(self) -> None:
+        if self.group_result is None or self.selected is None:
+            return
+        destination = self._ask_output("_Bill_Groups")
+        if destination is None:
+            return
+        before = self.selected.read_bytes()
+        write_groups_file(destination, self.selected.name, self.group_result)
+        if self.selected.read_bytes() != before:
+            messagebox.showerror(APP_TITLE, "The original Excel file was modified.")
+            return
+        self.output_path = destination
+        self.group_status.set(f"Groups saved to {destination.name}")
+        self.open_file_button.configure(state="normal")
+        self.open_folder_button.configure(state="normal")
+
+    def _export_remaining(self) -> None:
+        if self.group_result is None or self.selected is None:
+            return
+        destination = self._ask_output("_Remaining_Bills")
+        if destination is None:
+            return
+        before = self.selected.read_bytes()
+        write_remaining_file(destination, self.group_result)
+        if self.selected.read_bytes() != before:
+            messagebox.showerror(APP_TITLE, "The original Excel file was modified.")
+            return
+        self.output_path = destination
+        self.group_status.set(f"Remaining bills saved to {destination.name}")
+        self.open_file_button.configure(state="normal")
+        self.open_folder_button.configure(state="normal")
+
+    def _print_report(self) -> None:
+        if self.group_result is None or self.selected is None:
+            return
+        destination = self.selected.with_name(f"{self.selected.stem}_Group_Report.xlsx")
+        overwrite = False
+        if destination.exists():
+            answer = messagebox.askyesnocancel(
+                APP_TITLE,
+                f"{destination.name} already exists.\n\nYes: overwrite that report\nNo: save a new numbered file\nCancel: do not print",
+            )
+            if answer is None:
+                return
+            overwrite = bool(answer)
+            destination = next_named_path(self.selected, "_Group_Report", overwrite)
+        if destination.resolve() == self.selected.resolve():
+            messagebox.showerror(APP_TITLE, "Refusing to overwrite the original Excel file.")
+            return
+        before = self.selected.read_bytes()
+        write_group_report(destination, self.selected.name, self.group_result)
+        if self.selected.read_bytes() != before:
+            messagebox.showerror(APP_TITLE, "The original Excel file was modified.")
+            return
+        self.output_path = destination
+        self.group_status.set(f"Opened {destination.name}. Use Excel Print for the group report.")
+        os.startfile(destination)
+
+    def _reset_groups(self) -> None:
+        if self.group_result is None:
+            return
+        if not messagebox.askyesno(APP_TITLE, "Clear the groups on screen? The Excel file will not be changed."):
+            return
+        self.group_result = None
+        self.search_var.set("")
+        self.company_var.set("All")
+        self.group_no_var.set("All")
+        self.company_filter.configure(values=["All"])
+        self.group_filter.configure(values=["All"])
+        self.results_tree.delete(*self.results_tree.get_children())
+        self.group_progress["value"] = 0
+        self.group_status.set("Cleared. Select Generate Groups to run again.")
+        for button in (self.export_groups_button, self.export_remaining_button, self.print_button, self.reset_button):
+            button.configure(state="disabled")
 
     def _cancel(self) -> None:
         self.cancel_event.set()
