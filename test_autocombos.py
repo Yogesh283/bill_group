@@ -9,12 +9,17 @@ from pathlib import Path
 from openpyxl import Workbook, load_workbook
 
 from AutoCombo import (
+    account_all_group_rows,
+    group_bills,
+    group_stats,
     make_combos,
     next_output_path,
+    parse_group_inputs,
     parse_sizes,
     parse_targets,
     read_workbook,
     validate_solution,
+    write_group_report,
 )
 
 
@@ -160,6 +165,81 @@ class ComboTests(unittest.TestCase):
             self.assertEqual(len(result.remaining), 0)
             self.assertEqual(len(result.combos), 20)
             self.assertTrue(all(len(combo.bills) == 4 for combo in result.combos))
+
+
+class GroupingTests(unittest.TestCase):
+    def test_exact_five_bill_groups_keep_every_row(self):
+        rows = [("Alpha", 1000 + index, 4000) for index in range(10)]
+        rows.append(("Beta", 9001, "bad"))
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "groups.xlsx"
+            save_rows(path, rows)
+            original = path.read_bytes()
+            data = read_workbook(path)
+            bill_count, size, target = parse_group_inputs("", "5", "20,000")
+            run = group_bills(data, bill_count, size, target, 10, threading.Event())
+            stats = group_stats(run)
+            self.assertEqual(stats["total"], 11)
+            self.assertEqual(stats["processed"], 10)
+            self.assertEqual(stats["groups"], 2)
+            self.assertEqual(stats["grouped"], 10)
+            self.assertEqual(stats["remaining"], 1)
+            self.assertEqual(stats["grouped"] + stats["remaining"], stats["total"])
+            self.assertTrue(all(len(combo.bills) == 5 for combo in run.combos))
+            self.assertTrue(all(sum(bill.paise for bill in combo.bills) == target for combo in run.combos))
+            self.assertEqual(run.invalid[0].reason, "Amount is not numeric")
+            self.assertTrue(run.optimality_proven)
+            self.assertEqual(account_all_group_rows(run), [])
+            report = Path(folder) / "report.xlsx"
+            write_group_report(report, path.name, run)
+            self.assertEqual(path.read_bytes(), original)
+            saved = load_workbook(report, data_only=True)
+            self.assertEqual(saved["Groups"].max_row, 11)
+            self.assertEqual(saved["Remaining Bills"].max_row, 2)
+            saved.close()
+
+    def test_bill_count_and_single_size_are_enforced(self):
+        rows = [("Co", index + 1, 4000) for index in range(12)]
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "limit.xlsx"
+            save_rows(path, rows, header=False)
+            data = read_workbook(path)
+            run = group_bills(data, 5, 5, 2000000, 10, threading.Event())
+            stats = group_stats(run)
+            self.assertEqual(stats["groups"], 1)
+            self.assertEqual(stats["grouped"], 5)
+            self.assertEqual(len(run.remaining), 7)
+            self.assertTrue(all(run.reasons[bill.row] == "Outside the total bill count" for bill in run.remaining))
+            with self.assertRaises(ValueError):
+                parse_group_inputs("10", "4,5", "20000")
+            with self.assertRaises(ValueError):
+                group_bills(data, 50, 5, 2000000, 5, threading.Event())
+
+    def test_no_valid_combination_leaves_all_bills_remaining(self):
+        rows = [("Vendor", index + 1, 5000) for index in range(6)]
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "none.xlsx"
+            save_rows(path, rows, header=False)
+            data = read_workbook(path)
+            run = group_bills(data, None, 5, 2000000, 10, threading.Event())
+            self.assertEqual(len(run.combos), 0)
+            self.assertEqual(len(run.remaining), 6)
+            self.assertTrue(run.optimality_proven)
+            self.assertEqual(account_all_group_rows(run), [])
+
+    def test_maximum_group_count_with_many_equal_bills(self):
+        rows = [("Vendor", index + 1, 4000) for index in range(15)]
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "many_groups.xlsx"
+            save_rows(path, rows, header=False)
+            data = read_workbook(path)
+            run = group_bills(data, None, 5, 2000000, 20, threading.Event())
+            stats = group_stats(run)
+            self.assertEqual(stats["groups"], 3)
+            self.assertEqual(stats["grouped"], 15)
+            self.assertEqual(stats["remaining"], 0)
+            self.assertTrue(run.optimality_proven)
+            self.assertEqual(account_all_group_rows(run), [])
 
 
 if __name__ == "__main__":
