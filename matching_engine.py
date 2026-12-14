@@ -923,6 +923,85 @@ def _count_disjoint_groups(
     return count
 
 
+def _dfs_exact_group(
+    bills: list[tuple[int, int]], size: int, target_paise: int, budget: int, deadline: float
+) -> list[int] | None:
+    count = len(bills)
+    if count < size:
+        return None
+    prefix = [0]
+    for _index, amount in bills:
+        prefix.append(prefix[-1] + amount)
+    found: list[list[int]] = []
+    path: list[tuple[int, int]] = []
+    nodes = 0
+
+    def rec(start: int, left: int, need: int) -> None:
+        nonlocal nodes
+        if found or time.perf_counter() >= deadline:
+            return
+        nodes += 1
+        if nodes > budget:
+            return
+        if left == 0:
+            if need == 0:
+                found.append([item[0] for item in path])
+            return
+        if need <= 0 or count - start < left:
+            return
+        max_sum = prefix[start + left] - prefix[start]
+        min_sum = prefix[count] - prefix[count - left]
+        if need > max_sum or need < min_sum:
+            return
+        last = count - left + 1
+        for index in range(start, last):
+            row_index, amount = bills[index]
+            if amount > need:
+                continue
+            path.append((row_index, amount))
+            rec(index + 1, left - 1, need - amount)
+            path.pop()
+            if found:
+                return
+
+    rec(0, size, target_paise)
+    return found[0] if found else None
+
+
+def _fast_find_one_group(
+    amounts_by_row: dict[int, Decimal],
+    remaining: set[int],
+    size: int,
+    target_paise: int,
+    deadline: float,
+) -> list[int] | None:
+    if size < 1 or len(remaining) < size or time.perf_counter() >= deadline:
+        return None
+    bills = [
+        (index, _amount_to_paise(amounts_by_row[index]))
+        for index in remaining
+        if _amount_to_paise(amounts_by_row[index]) <= target_paise
+    ]
+    bills.sort(key=lambda item: item[1])
+    if len(bills) < size:
+        return None
+    if size == 2:
+        seen: dict[int, int] = {}
+        for index, amount in bills:
+            if time.perf_counter() >= deadline:
+                return None
+            need = target_paise - amount
+            partner = seen.get(need)
+            if partner is not None:
+                return sorted([index, partner])
+            seen[amount] = index
+        return None
+    if size == 3:
+        return _dfs_exact_group(bills, 3, target_paise, 120_000, deadline)
+    budget = max(80_000, 400_000 // max(1, size - 2))
+    return _dfs_exact_group(bills, size, target_paise, budget, deadline)
+
+
 def _max_repeated_groups_sequential(
     amounts_by_row: dict[int, Decimal],
     allowed_sizes: tuple[int, ...],
@@ -946,13 +1025,18 @@ def _max_repeated_groups_sequential(
     while len(remaining) >= min_size and time.perf_counter() < deadline:
         amount_groups = _amount_groups_for_rows(amounts_by_row, remaining)
         time_left = deadline - time.perf_counter()
-        slice_seconds = max(0.06, min(3.0, time_left / max(4.0, len(remaining) / max(min_size, 1))))
+        slice_seconds = max(0.35, min(10.0, time_left / max(1.5, len(remaining) / max(min_size, 1))))
         chosen: _SolveInfo | None = None
         chosen_size: int | None = None
         for size in allowed_sizes:
             prepared = _prepare_target(1, size, amount, paise, amount_groups)
             if prepared.structural_note:
                 continue
+            fast_rows = _fast_find_one_group(amounts_by_row, remaining, size, paise, deadline)
+            if fast_rows is not None:
+                chosen = _SolveInfo("EXACT", False, True, 0.0, 1, {1: fast_rows})
+                chosen_size = size
+                break
             solved = _solve_single(amount_groups, prepared, slice_seconds, None)
             solutions_seen += solved.solutions_seen
             if solved.assignment and (chosen_size is None or size < chosen_size):
