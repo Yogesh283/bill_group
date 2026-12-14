@@ -10,6 +10,7 @@ The uploaded file is read into memory and is never modified.
 from __future__ import annotations
 
 import base64
+import re
 import threading
 import time
 from io import BytesIO
@@ -44,6 +45,27 @@ def _brand_logo_path() -> Path | None:
     if _WHATSAPP_LOGO.is_file():
         return _WHATSAPP_LOGO
     return None
+
+
+def _parse_bill_sizes(text: str) -> tuple[int, ...]:
+    raw = "" if text is None else str(text).strip()
+    if not raw:
+        raise ValueError("Enter how many bills you want in each group.")
+    sizes: list[int] = []
+    for piece in re.split(r"[,;\s]+|\bor\b", raw, flags=re.IGNORECASE):
+        token = piece.strip()
+        if not token:
+            continue
+        if not token.isdigit():
+            raise ValueError(f"Bill count '{token}' is not a whole number.")
+        size = int(token)
+        if size < 1 or size > 20:
+            raise ValueError("Bill count must be from 1 to 20.")
+        if size not in sizes:
+            sizes.append(size)
+    if not sizes:
+        raise ValueError("Enter a bill count, such as 5 or 6,7.")
+    return tuple(sizes)
 
 
 def _auto_time_limit(row_count: int) -> int:
@@ -455,26 +477,30 @@ def main() -> None:
     customer_column = _optional_column(columns, ("customer", "client", "party"), amount_column)
     date_column = _optional_column(columns, ("date",), amount_column)
 
-    _BILL_COUNT_OPTIONS: dict[str, tuple[int, ...]] = {
-        "6 or 7": (6, 7),
-        "6": (6,),
-        "7": (7,),
-    }
     left, right = st.columns(2)
-    bill_label = left.selectbox("Bill count", list(_BILL_COUNT_OPTIONS.keys()), index=0)
-    bill_sizes = _BILL_COUNT_OPTIONS[bill_label]
-    bill_count = min(bill_sizes)
+    bill_count_text = left.text_input(
+        "Bill count",
+        value="",
+        placeholder="Apna number likhein: 5 ya 6,7",
+        help="Har group mein itne bills. Ek number ya do alag sizes, jaise 6,7",
+    )
     target_total = right.number_input("Amount", min_value=0.01, step=1.0, value=10000.0, format="%.2f")
     submitted = st.button("Run grouping", type="primary", width="stretch")
 
     if submitted:
         pack = None
-        if valid_count < bill_count:
+        try:
+            bill_sizes = _parse_bill_sizes(bill_count_text)
+            bill_count = min(bill_sizes)
+        except ValueError as exc:
+            st.error(str(exc))
+            bill_count = 0
+        if bill_count and valid_count < bill_count:
             st.error(
                 f"Only {valid_count:,} rows have a valid amount; you need at least {bill_count} for one group. "
                 "Check the Amount column or the sheet."
             )
-        else:
+        elif bill_count:
             match_table, skipped, _invalid = filter_matchable_rows(table, amount_column)
             pack = _run_match(
                 match_table,
