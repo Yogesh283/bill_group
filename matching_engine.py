@@ -329,22 +329,14 @@ def match_repeated_groups(
             0.25,
             f"Finding groups ({size_text}) totaling {format_amount(amount)}",
         )
-        if len(allowed_sizes) == 1:
-            pack = _max_uniform_groups_joint(
-                amount_groups,
-                allowed_sizes[0],
-                paise,
-                float(time_limit_seconds),
-                progress,
-            )
-        else:
-            pack = _max_variable_size_groups_joint(
-                amount_groups,
-                allowed_sizes,
-                paise,
-                float(time_limit_seconds),
-                progress,
-            )
+        pack = _max_repeated_groups_sequential(
+            amounts_by_row,
+            allowed_sizes,
+            amount,
+            paise,
+            float(time_limit_seconds),
+            progress,
+        )
         assignment = pack.assignment
         solutions_seen = pack.solutions_seen
         timed_out = pack.timed_out
@@ -931,6 +923,60 @@ def _count_disjoint_groups(
     return count
 
 
+def _max_repeated_groups_sequential(
+    amounts_by_row: dict[int, Decimal],
+    allowed_sizes: tuple[int, ...],
+    amount: Decimal,
+    paise: int,
+    time_limit_seconds: float,
+    progress: ProgressCallback | None,
+) -> _UniformGroupPack:
+    """Build as many disjoint exact-sum groups as possible, one group per solver pass."""
+    allowed_sizes = tuple(sorted({int(n) for n in allowed_sizes if int(n) > 0}))
+    if not allowed_sizes:
+        return _UniformGroupPack({}, 0, False, "INFEASIBLE")
+    min_size = allowed_sizes[0]
+    deadline = time.perf_counter() + max(0.2, time_limit_seconds)
+    remaining: set[int] = set(amounts_by_row)
+    assignment: dict[int, list[int]] = {}
+    solutions_seen = 0
+    timed_out = False
+    group_id = 1
+
+    while len(remaining) >= min_size and time.perf_counter() < deadline:
+        amount_groups = _amount_groups_for_rows(amounts_by_row, remaining)
+        time_left = deadline - time.perf_counter()
+        slice_seconds = max(0.06, min(3.0, time_left / max(4.0, len(remaining) / max(min_size, 1))))
+        chosen: _SolveInfo | None = None
+        chosen_size: int | None = None
+        for size in allowed_sizes:
+            prepared = _prepare_target(1, size, amount, paise, amount_groups)
+            if prepared.structural_note:
+                continue
+            solved = _solve_single(amount_groups, prepared, slice_seconds, None)
+            solutions_seen += solved.solutions_seen
+            if solved.assignment and (chosen_size is None or size < chosen_size):
+                chosen = solved
+                chosen_size = size
+            elif solved.timed_out:
+                timed_out = True
+        if chosen is None or not chosen.assignment:
+            break
+        if chosen.timed_out:
+            timed_out = True
+        row_indices = chosen.assignment[1]
+        assignment[group_id] = sorted(row_indices)
+        remaining.difference_update(row_indices)
+        group_id += 1
+        if progress is not None and group_id % 8 == 0:
+            progress(0.25 + min(0.55, group_id / 80.0), f"Built {group_id - 1} groups")
+
+    if len(remaining) >= min_size and time.perf_counter() >= deadline - 0.05:
+        timed_out = True
+    status_name = "OPTIMAL" if assignment and not timed_out else ("FEASIBLE" if assignment else "INFEASIBLE")
+    return _UniformGroupPack(assignment, solutions_seen, timed_out, status_name)
+
+
 def _smaller_total_candidates(
     amount_groups: list[_AmountGroup], bill_count: int, user_paise: int
 ) -> list[int]:
@@ -1443,12 +1489,10 @@ def _max_uniform_groups_joint(
     for group in amount_groups:
         for index in group.row_indices:
             hint_pool[index] = paise_to_amount(group.paise)
-    greedy_hint = _count_disjoint_groups(
+    _count_disjoint_groups(
         hint_pool, bill_count, paise, min(2.0, max(0.4, time_limit_seconds * 0.12))
     )
-    upper = min(max_groups, greedy_hint + 1) if greedy_hint > 0 else max_groups
-    upper = max(1, upper)
-    low, high = 0, upper
+    low, high = 0, max_groups
 
     while low <= high and time.perf_counter() < deadline:
         mid = (low + high) // 2
@@ -1457,7 +1501,7 @@ def _max_uniform_groups_joint(
             continue
         if progress is not None:
             progress(0.35, f"Checking {mid} groups together")
-        slice_seconds = max(0.18, min(4.0, (deadline - time.perf_counter()) / 2))
+        slice_seconds = max(0.12, min(8.0, (deadline - time.perf_counter()) / max(1.5, high.bit_length())))
         ok, assignment, seen, solved_name, timed = _try_k_uniform_groups(
             amount_groups, bill_count, paise, mid, slice_seconds
         )
@@ -1596,15 +1640,9 @@ def _max_variable_size_groups_joint(
     solutions_seen = 0
     timed_out = False
     status_name = "INFEASIBLE"
-    greedy_hint = 0
     for size in allowed_sizes:
-        greedy_hint = max(
-            greedy_hint,
-            _count_disjoint_groups(bill_pool, size, paise, min(2.0, max(0.4, time_limit_seconds * 0.12))),
-        )
-    upper = min(max_groups, greedy_hint + 1) if greedy_hint > 0 else max_groups
-    upper = max(1, upper)
-    low, high = 0, upper
+        _count_disjoint_groups(bill_pool, size, paise, min(2.0, max(0.4, time_limit_seconds * 0.12)))
+    low, high = 0, max_groups
 
     while low <= high and time.perf_counter() < deadline:
         mid = (low + high) // 2
@@ -1613,7 +1651,7 @@ def _max_variable_size_groups_joint(
             continue
         if progress is not None:
             progress(0.35, f"Checking {mid} groups together")
-        slice_seconds = max(0.18, min(4.0, (deadline - time.perf_counter()) / 2))
+        slice_seconds = max(0.12, min(8.0, (deadline - time.perf_counter()) / max(1.5, high.bit_length())))
         ok, assignment, seen, solved_name, timed = _try_k_variable_size_groups(
             amount_groups, allowed_sizes, paise, mid, slice_seconds
         )
