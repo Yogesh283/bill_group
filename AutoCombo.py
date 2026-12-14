@@ -234,8 +234,8 @@ def load_settings() -> dict:
         "target_amounts": DEFAULT_TARGETS,
         "time_limit_seconds": DEFAULT_SECONDS,
         "group_bill_count": "",
-        "group_size": "5",
-        "group_target": "20000",
+        "group_size": "",
+        "group_target": "",
     }
     path = settings_path()
     if not path.exists():
@@ -257,8 +257,8 @@ def save_settings(sizes_text: str, targets_text: str, seconds: int, grouping: di
         "target_amounts": targets_text.strip(),
         "time_limit_seconds": int(seconds),
         "group_bill_count": str(grouping.get("group_bill_count", "")).strip(),
-        "group_size": str(grouping.get("group_size", "5")).strip() or "5",
-        "group_target": str(grouping.get("group_target", "20000")).strip() or "20000",
+        "group_size": str(grouping.get("group_size", "")).strip(),
+        "group_target": str(grouping.get("group_target", "")).strip(),
     }
     settings_path().write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
@@ -1062,12 +1062,16 @@ def parse_group_inputs(count_text: str, size_text: str, target_text: str) -> tup
         if not raw_count.isdigit() or int(raw_count) < 1:
             raise ValueError("Total bill count must be a whole number of at least 1.")
         bill_count = int(raw_count)
+    if not str(size_text or "").strip():
+        raise ValueError("Enter bills per group (apna bill count). Example: 5")
+    if not str(target_text or "").strip():
+        raise ValueError("Enter target group amount in rupees (apni amount). Example: 20000")
     sizes = parse_sizes(size_text)
     if len(sizes) != 1:
-        raise ValueError("Enter one bills-per-group number, such as 5.")
+        raise ValueError("Enter only one bills-per-group number. Example: 5")
     targets = parse_targets(target_text)
     if len(targets) != 1:
-        raise ValueError("Enter one target group amount, such as 20000.")
+        raise ValueError("Enter only one target group amount in rupees. Example: 20000")
     return bill_count, sizes[0], targets[0]
 
 
@@ -1371,11 +1375,17 @@ def _sheet_setup(sheet, headers: list[str], widths: dict) -> None:
 
 def _write_group_rows(sheet, run: GroupRun) -> None:
     for combo in run.combos:
+        bills = sorted(combo.bills, key=lambda bill: bill.row)
         total = paise_to_rupees(combo.target_paise)
-        for bill in combo.bills:
-            sheet.append([combo.number, bill.row, safe_text(bill.number), safe_text(bill.company), bill.amount, total, "Exact"])
-            for column in (5, 6):
-                sheet.cell(sheet.max_row, column).number_format = "#,##0.00"
+        for index, bill in enumerate(bills):
+            group_label = combo.number if index == 0 else ""
+            group_total = total if index == len(bills) - 1 else None
+            sheet.append([group_label, bill.row, safe_text(bill.number), safe_text(bill.company), bill.amount, group_total, "Exact" if index == len(bills) - 1 else ""])
+            sheet.cell(sheet.max_row, 5).number_format = "#,##0.00"
+            if group_total is not None:
+                cell = sheet.cell(sheet.max_row, 6)
+                cell.number_format = '"₹"#,##0.00'
+                cell.font = Font(name="Calibri", bold=True, color="1F4E79", size=12)
 
 
 def _write_remaining_rows(sheet, run: GroupRun) -> None:
@@ -1482,17 +1492,11 @@ class App(tk.Tk):
         self.sizes_var = tk.StringVar(value=str(settings.get("bills_per_combo", DEFAULT_SIZES)))
         self.targets_var = tk.StringVar(value=str(settings.get("target_amounts", DEFAULT_TARGETS)))
         self.bill_count_var = tk.StringVar(value=str(settings.get("group_bill_count", "")))
-        self.group_size_var = tk.StringVar(value=str(settings.get("group_size", "5")))
-        self.group_target_var = tk.StringVar(value=str(settings.get("group_target", "20000")))
+        self.group_size_var = tk.StringVar(value=str(settings.get("group_size", "")))
+        self.group_target_var = tk.StringVar(value=str(settings.get("group_target", "")))
         self.search_var = tk.StringVar()
         self.company_var = tk.StringVar(value="All")
         self.group_no_var = tk.StringVar(value="All")
-        self.stat_total = tk.StringVar(value="0")
-        self.stat_processed = tk.StringVar(value="0")
-        self.stat_groups = tk.StringVar(value="0")
-        self.stat_grouped = tk.StringVar(value="0")
-        self.stat_remaining = tk.StringVar(value="0")
-        self.stat_remain_amount = tk.StringVar(value="₹0.00")
         try:
             seconds = int(settings.get("time_limit_seconds", DEFAULT_SECONDS))
         except (TypeError, ValueError):
@@ -1571,16 +1575,18 @@ class App(tk.Tk):
     def _build_grouping(self, body: tk.Frame) -> None:
         inputs = tk.Frame(body, bg="#F4F7FB")
         inputs.pack(fill="x", padx=8, pady=(8, 4))
-        self._inline(inputs, "Total Bill Count", self.bill_count_var, 12)
+        self._inline(inputs, "Total Bill Count (optional)", self.bill_count_var, 12)
         self._inline(inputs, "Bills Per Group", self.group_size_var, 8)
-        self._inline(inputs, "Target Group Amount", self.group_target_var, 14)
+        self._inline(inputs, "Target Group Amount (₹)", self.group_target_var, 14)
         self._inline(inputs, "Time Limit (seconds)", self.seconds_var, 8)
         tk.Label(
             body,
-            text="Bills are read from the selected Excel file. 5 means every group has exactly 5 bills, and the group total must equal the target exactly.",
+            text="Apna bill count aur apni target amount khud likhein. Khali Total Bill Count = Excel ki saari valid bills. "
+            "Jitna Bills Per Group likhenge, har group mein utne hi bill honge aur unka sum Target Group Amount ke barabar hona chahiye.",
             bg="#F4F7FB",
             fg="#667085",
             anchor="w",
+            wraplength=1000,
             font=("Segoe UI", 8),
         ).pack(fill="x", padx=8)
 
@@ -1608,21 +1614,6 @@ class App(tk.Tk):
         self.group_status = tk.StringVar(value="Select an Excel file, then click Generate Groups.")
         tk.Label(body, textvariable=self.group_status, bg="#F4F7FB", fg="#1A1A1A", anchor="w", justify="left", wraplength=1000, font=("Segoe UI", 9)).pack(fill="x", padx=8)
 
-        stats = tk.Frame(body, bg="#F4F7FB")
-        stats.pack(fill="x", padx=8, pady=6)
-        for label, variable in (
-            ("Total Bills", self.stat_total),
-            ("Bills Processed", self.stat_processed),
-            ("Total Groups", self.stat_groups),
-            ("Grouped Bills", self.stat_grouped),
-            ("Remaining Bills", self.stat_remaining),
-            ("Remaining Amount", self.stat_remain_amount),
-        ):
-            card = tk.Frame(stats, bg="white", highlightbackground="#D0D7E2", highlightthickness=1)
-            card.pack(side="left", fill="x", expand=True, padx=3)
-            tk.Label(card, text=label, bg="white", fg="#667085", font=("Segoe UI", 8)).pack(anchor="w", padx=8, pady=(4, 0))
-            tk.Label(card, textvariable=variable, bg="white", fg="#1F4E79", font=("Segoe UI", 12, "bold")).pack(anchor="w", padx=8, pady=(0, 4))
-
         filters = tk.Frame(body, bg="#F4F7FB")
         filters.pack(fill="x", padx=8, pady=4)
         tk.Label(filters, text="Bill Number", bg="#F4F7FB", fg="#1F4E79", font=("Segoe UI", 8, "bold")).pack(side="left")
@@ -1638,12 +1629,20 @@ class App(tk.Tk):
         self.group_filter.pack(side="left", padx=(4, 10))
         self.group_filter.bind("<<ComboboxSelected>>", lambda _event: self._show_groups())
 
-        tk.Label(body, text="Generated Groups", bg="#F4F7FB", fg="#1F4E79", font=("Segoe UI", 9, "bold")).pack(anchor="w", padx=8)
-        group_columns = ("group", "bill_id", "number", "company", "amount", "total", "status")
-        self.group_tree = self._tree(body, group_columns, ("Group Number", "Bill ID", "Bill Number", "Department / Company", "Bill Amount", "Group Total", "Group Status"), 7)
-        tk.Label(body, text="Remaining Bills", bg="#F4F7FB", fg="#1F4E79", font=("Segoe UI", 9, "bold")).pack(anchor="w", padx=8, pady=(6, 0))
-        remain_columns = ("bill_id", "number", "company", "amount", "reason")
-        self.remain_tree = self._tree(body, remain_columns, ("Bill ID", "Bill Number", "Department / Company", "Bill Amount", "Reason Not Grouped"), 6)
+        tk.Label(
+            body,
+            text="Upar groups (Group 1, Group 2, …), neeche bache hue bills",
+            bg="#F4F7FB",
+            fg="#1F4E79",
+            font=("Segoe UI", 9, "bold"),
+        ).pack(anchor="w", padx=8)
+        result_columns = ("group", "bill_id", "number", "company", "amount", "group_total", "note")
+        self.results_tree = self._tree(
+            body,
+            result_columns,
+            ("Group", "Bill ID", "Bill Number", "Department / Company", "Bill Amount", "Group Total", "Note"),
+            14,
+        )
 
         outputs = tk.Frame(body, bg="#F4F7FB")
         outputs.pack(fill="x", padx=8, pady=8)
@@ -1884,18 +1883,8 @@ class App(tk.Tk):
         self.after(100, self._poll)
 
     def _apply_stats(self, run: GroupRun) -> None:
-        stats = group_stats(run)
-        self.stat_total.set(str(stats["total"]))
-        self.stat_processed.set(str(stats["processed"]))
-        self.stat_groups.set(str(stats["groups"]))
-        self.stat_grouped.set(str(stats["grouped"]))
-        self.stat_remaining.set(str(stats["remaining"]))
-        self.stat_remain_amount.set(format_rupees(stats["remaining_amount"]))
         proof = "Maximum groups proven." if run.optimality_proven else "Maximum groups not proven."
-        self.group_status.set(
-            f"{stats['groups']} exact groups. {stats['grouped']} bills grouped. "
-            f"{stats['remaining']} remaining. {run.note} {proof}"
-        )
+        self.group_status.set(f"{len(run.combos)} groups ready. {proof}")
 
     def _row_visible(self, number: str, company: str, group_number: str) -> bool:
         query = self.search_var.get().strip().lower()
@@ -1911,27 +1900,55 @@ class App(tk.Tk):
 
     def _show_groups(self) -> None:
         run = self.group_result
-        for tree in (self.group_tree, self.remain_tree):
-            tree.delete(*tree.get_children())
+        self.results_tree.delete(*self.results_tree.get_children())
         if run is None:
             return
         companies = sorted({bill.company for bill in run.bills} | {row.company for row in run.invalid})
         self.company_filter.configure(values=["All"] + companies)
         self.group_filter.configure(values=["All"] + [str(combo.number) for combo in run.combos])
-        for combo in run.combos:
-            total = format_rupees(combo.target_paise)
-            for bill in combo.bills:
-                if not self._row_visible(bill.number, bill.company, str(combo.number)):
-                    continue
-                self.group_tree.insert("", "end", values=(combo.number, bill.row, bill.number, bill.company, format_rupees(bill.paise), total, "Exact"))
-        for bill in run.remaining:
+        for combo in sorted(run.combos, key=lambda item: item.number):
+            bills = sorted(combo.bills, key=lambda bill: bill.row)
+            visible = [bill for bill in bills if self._row_visible(bill.number, bill.company, str(combo.number))]
+            if not visible:
+                continue
+            group_total = format_rupees(combo.target_paise)
+            for index, bill in enumerate(visible):
+                group_label = f"Group {combo.number}" if index == 0 else ""
+                total_cell = group_total if index == len(visible) - 1 else ""
+                self.results_tree.insert(
+                    "",
+                    "end",
+                    values=(group_label, bill.row, bill.number, bill.company, format_rupees(bill.paise), total_cell, ""),
+                )
+        remaining_label_used = False
+        for bill in sorted(run.remaining, key=lambda item: item.row):
             if not self._row_visible(bill.number, bill.company, ""):
                 continue
-            self.remain_tree.insert("", "end", values=(bill.row, bill.number, bill.company, format_rupees(bill.paise), run.reasons.get(bill.row, "")))
+            label = "Remaining" if not remaining_label_used else ""
+            remaining_label_used = True
+            self.results_tree.insert(
+                "",
+                "end",
+                values=(
+                    label,
+                    bill.row,
+                    bill.number,
+                    bill.company,
+                    format_rupees(bill.paise),
+                    "",
+                    run.reasons.get(bill.row, ""),
+                ),
+            )
         for row in run.invalid:
             if not self._row_visible(row.number, row.company, ""):
                 continue
-            self.remain_tree.insert("", "end", values=(row.row, row.number, row.company, row.raw, row.reason))
+            label = "Remaining" if not remaining_label_used else ""
+            remaining_label_used = True
+            self.results_tree.insert(
+                "",
+                "end",
+                values=(label, row.row, row.number, row.company, row.raw, "", row.reason),
+            )
         state = "normal" if run.combos or run.remaining or run.invalid else "disabled"
         self.export_groups_button.configure(state="normal" if run.combos else "disabled")
         self.export_remaining_button.configure(state="normal" if run.remaining or run.invalid else "disabled")
@@ -2026,11 +2043,7 @@ class App(tk.Tk):
         self.group_no_var.set("All")
         self.company_filter.configure(values=["All"])
         self.group_filter.configure(values=["All"])
-        for variable in (self.stat_total, self.stat_processed, self.stat_groups, self.stat_grouped, self.stat_remaining):
-            variable.set("0")
-        self.stat_remain_amount.set("₹0.00")
-        self.group_tree.delete(*self.group_tree.get_children())
-        self.remain_tree.delete(*self.remain_tree.get_children())
+        self.results_tree.delete(*self.results_tree.get_children())
         self.group_progress["value"] = 0
         self.group_status.set("Cleared. Select Generate Groups to run again.")
         for button in (self.export_groups_button, self.export_remaining_button, self.print_button, self.reset_button):

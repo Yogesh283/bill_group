@@ -65,6 +65,10 @@ class ParseTests(unittest.TestCase):
             parse_sizes("21")
         with self.assertRaises(ValueError):
             parse_targets("-5")
+        with self.assertRaises(ValueError):
+            parse_group_inputs("", "", "20000")
+        with self.assertRaises(ValueError):
+            parse_group_inputs("", "5", "")
 
     def test_output_name_does_not_overwrite_without_permission(self):
         with tempfile.TemporaryDirectory() as folder:
