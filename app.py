@@ -29,7 +29,7 @@ from matching_engine import (
 
 _APP_DIR = Path(__file__).resolve().parent
 _LOGO_PATH = _APP_DIR / "assets" / "paymk_logo.png"
-MAX_AUTO_SECONDS = 60
+MAX_AUTO_SECONDS = 90
 
 
 _WHATSAPP_LOGO = Path(
@@ -70,7 +70,7 @@ def _parse_bill_sizes(text: str) -> tuple[int, ...]:
 
 def _auto_time_limit(row_count: int) -> int:
     rows = max(1, int(row_count))
-    return min(MAX_AUTO_SECONDS, max(20, 12 + rows // 12))
+    return min(MAX_AUTO_SECONDS, max(35, 22 + rows // 8))
 
 
 def _progress_caption(message: str, fraction: float, time_limit: int, *, elapsed: float | None = None) -> str:
@@ -81,10 +81,12 @@ def _progress_caption(message: str, fraction: float, time_limit: int, *, elapsed
     return f"{message} · {percent}%{elapsed_bit} · ~{remaining}s left"
 
 
-def _render_brand_logo(logo_path: Path) -> None:
+def _render_brand_logo(logo_path: Path, *, sidebar: bool = False) -> None:
     encoded = base64.b64encode(logo_path.read_bytes()).decode("ascii")
+    brand_class = "paymk-brand paymk-brand--sidebar" if sidebar else "paymk-brand"
+    logo_class = "paymk-logo paymk-logo--sidebar" if sidebar else "paymk-logo"
     st.markdown(
-        f'<div class="paymk-brand"><img class="paymk-logo" src="data:image/png;base64,{encoded}" alt="Paymk.live" /></div>',
+        f'<div class="{brand_class}"><img class="{logo_class}" src="data:image/png;base64,{encoded}" alt="Paymk.live" /></div>',
         unsafe_allow_html=True,
     )
 
@@ -170,7 +172,8 @@ def main() -> None:
     st.set_page_config(
         page_title="Paymk.live — Bill Grouping",
         page_icon=str(logo_path) if logo_path else None,
-        layout="centered",
+        layout="wide",
+        initial_sidebar_state="expanded",
     )
     st.markdown(
         """
@@ -459,18 +462,30 @@ def main() -> None:
             background: linear-gradient(90deg, #93c5fd, #c4b5fd, #67e8f9, #6ee7b7);
             border-radius: 2px;
         }
+        section[data-testid="stSidebar"] {
+            background: linear-gradient(180deg, #0f172a 0%, #1e3a8a 55%, #312e81 100%) !important;
+            border-right: 1px solid rgba(148, 163, 184, 0.35);
+        }
+        section[data-testid="stSidebar"] label,
+        section[data-testid="stSidebar"] p,
+        section[data-testid="stSidebar"] span,
+        section[data-testid="stSidebar"] small,
+        section[data-testid="stSidebar"] [data-testid="stMarkdownContainer"] p {
+            color: #e2e8f0 !important;
+        }
+        section[data-testid="stSidebar"] .stCaption { color: #94a3b8 !important; }
         .paymk-brand {
             display: flex;
             justify-content: center;
             align-items: center;
             width: 100%;
-            margin: 0 auto 1.15rem;
-            padding: clamp(0.65rem, 2vw, 1rem) clamp(0.4rem, 2.5vw, 0.85rem);
-            border-radius: 16px;
-            background: linear-gradient(135deg, #0f172a 0%, #1e3a8a 42%, #4f46e5 68%, #0891b2 100%);
-            box-shadow: 0 10px 32px rgba(30, 64, 175, 0.28);
+            margin: 0 auto 0.75rem;
+            padding: 0.5rem 0.35rem;
+            border-radius: 12px;
+            background: rgba(15, 23, 42, 0.35);
             overflow: visible;
         }
+        .paymk-brand--sidebar { margin-bottom: 0.5rem; }
         .paymk-logo {
             width: min(100%, 520px);
             max-width: 94vw;
@@ -479,6 +494,19 @@ def main() -> None:
             object-position: center;
             display: block;
         }
+        .paymk-logo--sidebar {
+            width: 100%;
+            max-width: 200px;
+        }
+        .main-hero {
+            margin: 0.25rem 0 1.1rem 0;
+            padding: 1.15rem 1.35rem;
+            border-radius: 16px;
+            border: 1px solid #c7d2fe;
+            background: linear-gradient(135deg, rgba(255,255,255,0.96), rgba(239,246,255,0.94));
+            box-shadow: 0 12px 36px rgba(79, 70, 229, 0.1);
+        }
+        .main-hero h1 { margin-top: 0 !important; margin-bottom: 0.35rem !important; }
         @media (max-width: 480px) {
             .paymk-logo {
                 width: min(100%, 360px);
@@ -495,30 +523,42 @@ def main() -> None:
         """,
         unsafe_allow_html=True,
     )
-    if logo_path:
-        _render_brand_logo(logo_path)
-    st.title("Bill Grouping")
+    with st.sidebar:
+        if logo_path:
+            _render_brand_logo(logo_path, sidebar=True)
+        st.markdown("##### सेटिंग्स")
+        uploaded = st.file_uploader("Excel file", type=["xlsx", "xls"], accept_multiple_files=False)
+        bill_count_text = st.text_input(
+            "Bill count",
+            value="",
+            placeholder="5 या 6,7",
+            help="Har group mein kitne bills",
+        )
+        target_total = st.number_input("Group total (₹)", min_value=0.01, step=1.0, value=10000.0, format="%.2f")
+        submitted = st.button("Run grouping", type="primary", use_container_width=True)
 
-    uploaded = st.file_uploader("Excel file", type=["xlsx", "xls"], accept_multiple_files=False)
+    st.markdown(
+        '<div class="main-hero"><h1>Bill Grouping</h1>'
+        "<p>Ek hi baar mein <strong>maximum groups</strong> — same Excel, same settings par hamesha same result.</p></div>",
+        unsafe_allow_html=True,
+    )
+
     if uploaded is None:
-        st.info("Upload an Excel (.xlsx) file to begin.")
+        st.info("बाएँ पैनल से Excel अपलोड करें, bill count और amount भरें, फिर **Run grouping** दबाएँ।")
         return
 
     file_token = (uploaded.name, uploaded.size)
     if st.session_state.get("file_token") != file_token:
         st.session_state["file_token"] = file_token
         st.session_state.pop("pack", None)
-    file_progress = st.progress(0.0, text="Loading Excel file… · 0% complete")
-    file_progress.progress(0.45, text="Loading Excel file… · 45% complete")
-    try:
-        table = load_excel(uploaded.getvalue(), uploaded.name)
-    except ValueError as exc:
-        file_progress.empty()
-        st.error(str(exc))
-        return
-    file_progress.progress(1.0, text="File loaded · 100% complete")
-    time.sleep(0.15)
-    file_progress.empty()
+        st.session_state.pop("run_key", None)
+
+    with st.spinner("Excel load ho rahi hai…"):
+        try:
+            table = load_excel(uploaded.getvalue(), uploaded.name)
+        except ValueError as exc:
+            st.error(str(exc))
+            return
 
     columns = [str(column) for column in table.columns]
     amount_column = _amount_column(table, columns)
@@ -527,15 +567,10 @@ def main() -> None:
     customer_column = _optional_column(columns, ("customer", "client", "party"), amount_column)
     date_column = _optional_column(columns, ("date",), amount_column)
 
-    left, right = st.columns(2)
-    bill_count_text = left.text_input(
-        "Bill count",
-        value="",
-        placeholder="Apna number likhein: 5 ya 6,7",
-        help="Har group mein itne bills. Ek number ya do alag sizes, jaise 6,7",
-    )
-    target_total = right.number_input("Amount", min_value=0.01, step=1.0, value=10000.0, format="%.2f")
-    submitted = st.button("Run grouping", type="primary", width="stretch")
+    m1, m2, m3 = st.columns(3)
+    m1.metric("Rows", f"{len(table):,}")
+    m2.metric("Valid amounts", f"{valid_count:,}")
+    m3.metric("File", uploaded.name)
 
     if submitted:
         pack = None
@@ -545,7 +580,19 @@ def main() -> None:
         except ValueError as exc:
             st.error(str(exc))
             bill_count = 0
-        if bill_count and valid_count < bill_count:
+        amount, paise, money_error = parse_money(target_total)
+        if money_error or paise is None or paise <= 0:
+            st.error(f"Group total valid nahi hai: {money_error or 'invalid'}")
+            bill_count = 0
+        run_key = (file_token, bill_sizes, int(paise) if paise else 0)
+        if (
+            bill_count
+            and valid_count >= bill_count
+            and st.session_state.get("run_key") == run_key
+            and st.session_state.get("pack") is not None
+        ):
+            st.info("Same file और same settings — पिछला final result दिखाया जा रहा है।")
+        elif bill_count and valid_count < bill_count:
             st.error(
                 f"Only {valid_count:,} rows have a valid amount; you need at least {bill_count} for one group. "
                 "Check the Amount column or the sheet."
@@ -566,6 +613,8 @@ def main() -> None:
             )
         if pack is not None:
             st.session_state["pack"] = pack
+            st.session_state["run_key"] = run_key
+
     pack = st.session_state.get("pack")
     if pack is not None:
         _show_results(pack)
@@ -649,13 +698,26 @@ def _run_match(
 def _show_results(pack: dict) -> None:
     result = pack["result"]
     st.divider()
+    matched_bills = len(result.matched_row_indices)
+    left = len(result.unmatched_row_indices)
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Groups", len(result.groups))
+    c2.metric("Bills grouped", matched_bills)
+    c3.metric("Remaining", left)
+    c4.metric("Time", f"{result.solve_seconds:.1f}s")
+
     if result.groups:
         st.success(result.matching_status)
     else:
         st.warning(result.matching_status)
+    if result.timed_out and result.groups:
+        st.warning(
+            "Time limit ke karan poora optimize nahi ho paya. Settings same rakhein aur dubara Run karne par "
+            "zyada groups mil sakte hain — ab engine ek hi baar mein maximum groups dhoondhta hai."
+        )
     st.caption(
-        f"Matching took {result.solve_seconds:.1f}s (auto limit up to {int(result.time_limit_seconds)}s). "
-        "The bar updates while groups are found — page answers when matching finishes."
+        f"Solver limit: {int(result.time_limit_seconds)}s · "
+        "Har click par same file + same amount + same bill count = same groups (cache)."
     )
     workbook = build_workbook(
         result,

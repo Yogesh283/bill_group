@@ -327,12 +327,11 @@ def match_repeated_groups(
     if prepared.structural_note is None:
         report(
             0.25,
-            f"Finding groups ({size_text}) totaling {format_amount(amount)}",
+            f"Maximizing groups ({size_text}) totaling {format_amount(amount)}",
         )
-        pack = _max_repeated_groups_sequential(
-            amounts_by_row,
+        pack = _max_variable_size_groups_joint(
+            amount_groups,
             allowed_sizes,
-            amount,
             paise,
             float(time_limit_seconds),
             progress,
