@@ -29,7 +29,7 @@ from matching_engine import (
 
 _APP_DIR = Path(__file__).resolve().parent
 _LOGO_PATH = _APP_DIR / "assets" / "paymk_logo.png"
-MAX_AUTO_SECONDS = 120
+MAX_AUTO_SECONDS = 60
 
 
 _WHATSAPP_LOGO = Path(
@@ -70,14 +70,15 @@ def _parse_bill_sizes(text: str) -> tuple[int, ...]:
 
 def _auto_time_limit(row_count: int) -> int:
     rows = max(1, int(row_count))
-    return min(MAX_AUTO_SECONDS, max(90, 60 + rows // 8))
+    return min(MAX_AUTO_SECONDS, max(20, 12 + rows // 12))
 
 
-def _progress_caption(message: str, fraction: float, time_limit: int) -> str:
+def _progress_caption(message: str, fraction: float, time_limit: int, *, elapsed: float | None = None) -> str:
     fraction = min(max(fraction, 0.0), 1.0)
     percent = int(fraction * 100)
     remaining = max(0, int((1.0 - fraction) * time_limit))
-    return f"{message} · {percent}% complete · ~{remaining}s auto"
+    elapsed_bit = f" · {int(elapsed)}s elapsed" if elapsed is not None else ""
+    return f"{message} · {percent}%{elapsed_bit} · ~{remaining}s left"
 
 
 def _render_brand_logo(logo_path: Path) -> None:
@@ -609,9 +610,6 @@ def _run_match(
             )
             holder["pack"] = {
                 "result": result,
-                "workbook": build_workbook(
-                    result, customer_column=customer_column, date_column=date_column, source_name=source_name
-                ),
                 "customer_column": customer_column,
                 "date_column": date_column,
                 "source_name": source_name,
@@ -622,18 +620,20 @@ def _run_match(
     time_limit = min(MAX_AUTO_SECONDS, max(1, int(time_limit)))
     worker_thread = threading.Thread(target=worker, daemon=True)
     worker_thread.start()
+    started_at = time.time()
     progress_bar = st.progress(
-        0.02, text=_progress_caption("Starting", 0.02, time_limit)
+        0.02, text=_progress_caption("Starting", 0.02, time_limit, elapsed=0)
     )
     while worker_thread.is_alive():
         message = str(holder.get("message", "Matching"))
         fraction = float(holder.get("fraction", 0.1))
         display_fraction = min(max(fraction, 0.02), 0.99)
+        elapsed = time.time() - started_at
         progress_bar.progress(
             display_fraction,
-            text=_progress_caption(message, display_fraction, time_limit),
+            text=_progress_caption(message, display_fraction, time_limit, elapsed=elapsed),
         )
-        time.sleep(0.3)
+        time.sleep(0.15)
     worker_thread.join()
     progress_bar.empty()
     if errors:
@@ -653,6 +653,10 @@ def _show_results(pack: dict) -> None:
         st.success(result.matching_status)
     else:
         st.warning(result.matching_status)
+    st.caption(
+        f"Matching took {result.solve_seconds:.1f}s (auto limit up to {int(result.time_limit_seconds)}s). "
+        "The bar updates while groups are found — page answers when matching finishes."
+    )
     workbook = build_workbook(
         result,
         customer_column=pack.get("customer_column"),
