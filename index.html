@@ -16,13 +16,20 @@
   </script>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <script src="https://unpkg.com/lucide@latest"></script>
-  <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
+  <script defer src="https://unpkg.com/lucide@0.468.0/dist/umd/lucide.min.js"></script>
   <style>
     .tab-active { border-color: #4f46e5; color: #4338ca; background: #eef2ff; border-bottom-width: 2px; }
   </style>
 </head>
 <body class="bg-slate-100 text-slate-900 font-sans min-h-screen">
+  <div id="pageLoader" class="fixed inset-0 z-50 flex items-center justify-center bg-slate-100 text-slate-700">
+    <p class="text-sm font-medium">Loading Bill Grouping Engine…</p>
+  </div>
+  <div id="busyOverlay" class="hidden fixed inset-0 z-40 flex items-center justify-center bg-slate-900/40">
+    <div class="bg-white rounded-xl px-6 py-4 shadow-lg text-center">
+      <p class="text-sm font-semibold text-indigo-800" data-busy-msg>Working…</p>
+    </div>
+  </div>
   <header class="border-b border-slate-200 bg-white shadow-sm">
     <div class="max-w-7xl mx-auto px-4 py-4 flex flex-col md:flex-row md:items-center md:justify-between gap-3">
       <div>
@@ -153,6 +160,6 @@
     </div>
   </main>
 
-  <script src="app.js"></script>
+  <script defer src="app.js"></script>
 </body>
 </html>

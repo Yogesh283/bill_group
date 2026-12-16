@@ -171,6 +171,47 @@ function buildCombos(bills, size, startIdx = 0) {
   return results;
 }
 
+function billsByPaise(unusedSorted) {
+  const map = new Map();
+  for (const bill of unusedSorted) {
+    if (!map.has(bill.paise)) map.set(bill.paise, []);
+    map.get(bill.paise).push(bill);
+  }
+  return [...map.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .map(([paise, list]) => ({ paise, bills: list }));
+}
+
+function findOneGroupAmountDFS(unusedSorted, k, targetPaise) {
+  const tiers = billsByPaise(unusedSorted);
+  const chosen = [];
+
+  function rec(tierIndex, needBills, needPaise) {
+    if (needBills === 0 && needPaise === 0) return true;
+    if (needBills < 0 || needPaise < 0 || tierIndex >= tiers.length) return false;
+    const { paise, bills } = tiers[tierIndex];
+    const maxTake = Math.min(bills.length, needBills, paise > 0 ? Math.floor(needPaise / paise) : 0);
+    for (let take = maxTake; take >= 0; take--) {
+      const slice = bills.slice(0, take);
+      for (const b of slice) chosen.push(b);
+      if (rec(tierIndex + 1, needBills - take, needPaise - take * paise)) return true;
+      for (let i = 0; i < take; i++) chosen.pop();
+    }
+    return false;
+  }
+
+  if (!rec(0, k, targetPaise)) return null;
+  return chosen.map((b) => b.billIndex).sort((a, b) => a - b);
+}
+
+function findOneGroup(unusedSorted, k, targetPaise) {
+  if (unusedSorted.length < k) return null;
+  const fast = findOneGroupAmountDFS(unusedSorted, k, targetPaise);
+  if (fast) return fast;
+  if (unusedSorted.length <= 90) return findOneGroupMITM(unusedSorted, k, targetPaise);
+  return null;
+}
+
 function findOneGroupMITM(unusedSorted, k, targetPaise) {
   const n = unusedSorted.length;
   if (n < k) return null;
@@ -245,7 +286,7 @@ function greedyGroups(bills, k, targetPaise) {
   let unused = canonicalSort(bills);
   const groups = [];
   while (unused.length >= k) {
-    const found = findOneGroupMITM(unused, k, targetPaise);
+    const found = findOneGroup(unused, k, targetPaise);
     if (!found) break;
     groups.push({ indices: found });
     const rem = new Set(found);
@@ -257,13 +298,16 @@ function greedyGroups(bills, k, targetPaise) {
 
 function tryFormGroupFromPool(pool, k, targetPaise) {
   const sorted = canonicalSort(pool);
-  return findOneGroupMITM(sorted, k, targetPaise);
+  return findOneGroup(sorted, k, targetPaise);
 }
 
 function swapOptimize(allBills, groups, unused, k, targetPaise) {
+  if (allBills.length > 200) return { groups, unused };
   const billByIndex = new Map(allBills.map((b) => [b.billIndex, b]));
   let improved = true;
-  while (improved) {
+  let passes = 0;
+  while (improved && passes < 12) {
+    passes += 1;
     improved = false;
     const unusedSet = new Set(unused.map((b) => b.billIndex));
 
@@ -359,6 +403,26 @@ function hashResult(groups, k, targetPaise) {
   return `GRP-${(h >>> 0).toString(16).toUpperCase().padStart(8, "0")}`;
 }
 
+function setBusy(on, message) {
+  const el = $("busyOverlay");
+  if (!el) return;
+  el.classList.toggle("hidden", !on);
+  const label = el.querySelector("[data-busy-msg]");
+  if (label) label.textContent = message || "Working…";
+}
+
+function loadXlsxScript() {
+  if (window.XLSX) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const script = document.createElement("script");
+    script.src = "https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js";
+    script.async = true;
+    script.onload = () => resolve();
+    script.onerror = () => reject(new Error("SheetJS (xlsx) CDN failed to load. Check network."));
+    document.head.appendChild(script);
+  });
+}
+
 function runGrouping(mode) {
   const k = parseInt($("billsPerGroup").value, 10);
   const targetRupees = Number($("groupTotal").value);
@@ -392,7 +456,14 @@ function runGrouping(mode) {
     return;
   }
 
-  const { groups, remaining } = findMaxDisjointGroups(pool, k, targetPaise);
+  setBusy(true, "Grouping… please wait");
+  let groups;
+  let remaining;
+  try {
+    ({ groups, remaining } = findMaxDisjointGroups(pool, k, targetPaise));
+  } finally {
+    setBusy(false);
+  }
   const stamped = groups.map((g, i) => ({
     ...g,
     groupNo: state.groups.length + i + 1,
@@ -468,9 +539,15 @@ function renderDashboard(resultId, k, targetPaise) {
     `</tbody></table>`;
 }
 
-function exportWorkbook() {
+async function exportWorkbook() {
   if (!state.groups.length) {
     alert("Run grouping first.");
+    return;
+  }
+  try {
+    await loadXlsxScript();
+  } catch (err) {
+    alert(err.message);
     return;
   }
   const k = parseInt($("billsPerGroup").value, 10);
@@ -570,7 +647,15 @@ function populateColumnDropdowns() {
     state.columns.map((c, i) => `<option value="${i}" ${!state.useRowAsKno && i === state.knoCol ? "selected" : ""}>${c}</option>`).join("");
 }
 
-function loadWorkbook(buffer, name) {
+async function loadWorkbook(buffer, name) {
+  setBusy(true, "Reading Excel…");
+  try {
+    await loadXlsxScript();
+  } catch (err) {
+    setBusy(false);
+    alert(err.message);
+    return;
+  }
   const data = new Uint8Array(buffer);
   const wb = XLSX.read(data, { type: "array" });
   const sheetName = wb.SheetNames[0];
@@ -594,15 +679,16 @@ function loadWorkbook(buffer, name) {
   $("sheetName").textContent = sheetName;
   $("rowCount").textContent = matrix.length - dataStart;
   refreshPreview();
+  setBusy(false);
 }
 
 function loadSample550() {
-  const amounts = [4200, 5800, 3100, 6900, 5000, 4500, 5500, 3800, 6200, 4000];
+  setBusy(true, "Building 550 sample bills…");
   const matrix = [];
-  let kno = 320425025451n;
+  const knoBase = 320425025451;
   for (let i = 0; i < 550; i++) {
-    const amt = amounts[i % amounts.length] + (i % 7) * 100;
-    matrix.push([String(kno + BigInt(i)), amt]);
+    const amt = 4000;
+    matrix.push([String(knoBase + i), amt]);
   }
   state.fileName = "Sample_550_Bills.xlsx";
   state.sheetName = "Sheet1";
@@ -620,6 +706,7 @@ function loadSample550() {
   $("sheetName").textContent = state.sheetName;
   $("rowCount").textContent = "550";
   refreshPreview();
+  setBusy(false);
 }
 
 function wireUI() {
@@ -663,8 +750,12 @@ function wireUI() {
   });
 
   $("btnSample").addEventListener("click", loadSample550);
-  $("btnFresh").addEventListener("click", () => runGrouping("fresh"));
-  $("btnRemaining").addEventListener("click", () => runGrouping("remaining"));
+  $("btnFresh").addEventListener("click", () => {
+    setTimeout(() => runGrouping("fresh"), 10);
+  });
+  $("btnRemaining").addEventListener("click", () => {
+    setTimeout(() => runGrouping("remaining"), 10);
+  });
   $("btnDownload").addEventListener("click", exportWorkbook);
 
   document.querySelectorAll("[data-tab]").forEach((btn) => {
@@ -677,6 +768,8 @@ function wireUI() {
   });
 
   if (window.lucide) lucide.createIcons();
+  setBusy(false);
+  $("pageLoader")?.classList.add("hidden");
 }
 
 document.addEventListener("DOMContentLoaded", wireUI);
