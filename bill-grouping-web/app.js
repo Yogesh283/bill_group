@@ -1,0 +1,682 @@
+/* Bill Grouping Engine — 100% client-side, deterministic integer-paise grouping */
+
+const state = {
+  fileName: "",
+  sheetName: "",
+  rawMatrix: [],
+  columns: [],
+  amountCol: 0,
+  knoCol: 0,
+  useRowAsKno: false,
+  allRows: [],
+  validBills: [],
+  groups: [],
+  remaining: [],
+  runLog: [],
+  lastSolveMs: 0,
+};
+
+const $ = (id) => document.getElementById(id);
+
+function cleanAmount(raw) {
+  if (raw === null || raw === undefined || raw === "") return null;
+  if (typeof raw === "number") {
+    if (!Number.isFinite(raw)) return null;
+    return Math.round(raw * 100);
+  }
+  let s = String(raw).replace(/[₹,\s]/g, "").trim();
+  if (!s) return null;
+  const n = Number(s);
+  if (!Number.isFinite(n)) return null;
+  return Math.round(n * 100);
+}
+
+function paiseToRupee(p) {
+  return (p / 100).toFixed(2);
+}
+
+function isMostlyNumericRow(row) {
+  let numeric = 0;
+  let knoLike = 0;
+  for (const cell of row) {
+    const s = String(cell).trim();
+    if (!s) continue;
+    const digits = s.replace(/\D/g, "");
+    if (/^\d{9,15}$/.test(digits)) knoLike++;
+    const p = cleanAmount(cell);
+    if (p !== null && p > 0) numeric++;
+  }
+  return knoLike + numeric >= Math.max(1, row.filter((c) => String(c).trim()).length - 1);
+}
+
+function stripMetadata(matrix) {
+  const out = [];
+  for (const row of matrix) {
+    const lead = String(row[0] ?? "").trim().toLowerCase();
+    if (lead.includes("left out records")) continue;
+    if (row.every((c) => String(c).trim() === "")) continue;
+    out.push(row);
+  }
+  return out;
+}
+
+function matrixToColumns(matrix) {
+  if (!matrix.length) return { columns: [], dataStart: 0 };
+  const headerless = isMostlyNumericRow(matrix[0]);
+  const width = Math.max(...matrix.map((r) => r.length));
+  const labels = [];
+  for (let i = 0; i < width; i++) {
+    labels.push(`Column ${String.fromCharCode(65 + i)}`);
+  }
+  if (!headerless) {
+    for (let i = 0; i < width; i++) {
+      const h = String(matrix[0][i] ?? "").trim();
+      labels[i] = h || labels[i];
+    }
+    return { columns: labels, dataStart: 1 };
+  }
+  for (let i = 0; i < width; i++) labels[i] = `Column ${String.fromCharCode(65 + i)}`;
+  return { columns: labels, dataStart: 0 };
+}
+
+function detectColumns(matrix, dataStart, labels) {
+  const sample = matrix.slice(dataStart, Math.min(matrix.length, dataStart + 120));
+  const cols = labels.length;
+  let knoCol = 0;
+  let amountCol = 0;
+  let bestKno = -1;
+  let bestAmt = -1;
+
+  for (let c = 0; c < cols; c++) {
+    let knoScore = 0;
+    let amtScore = 0;
+    for (const row of sample) {
+      const v = row[c];
+      const s = String(v ?? "").trim();
+      const digits = s.replace(/\D/g, "");
+      if (/^\d{9,15}$/.test(digits)) knoScore += 3;
+      const p = cleanAmount(v);
+      if (p !== null && p > 0 && p < 1_000_000_000) {
+        if (digits.length >= 9 && digits.length <= 15 && Number(digits) === p / 100) {
+          /* skip kno mistaken as amount */
+        } else if (digits.length < 9 || p < 100_000_000) {
+          amtScore += 2;
+        }
+      }
+    }
+    if (knoScore > bestKno) {
+      bestKno = knoScore;
+      knoCol = c;
+    }
+    if (amtScore > bestAmt) {
+      bestAmt = amtScore;
+      amountCol = c;
+    }
+  }
+  if (amountCol === knoCol) {
+    for (let c = 0; c < cols; c++) {
+      if (c === knoCol) continue;
+      const p = cleanAmount(sample[0]?.[c]);
+      if (p !== null && p > 0) {
+        amountCol = c;
+        break;
+      }
+    }
+  }
+  return { knoCol, amountCol };
+}
+
+function parseMatrix(matrix, knoCol, amountCol, dataStart, useRowAsKno) {
+  const bills = [];
+  for (let r = dataStart; r < matrix.length; r++) {
+    const row = matrix[r];
+    const paise = cleanAmount(row[amountCol]);
+    if (paise === null || paise <= 0) continue;
+    let kno = useRowAsKno ? String(r + 1) : String(row[knoCol] ?? "").trim() || `R${r + 1}`;
+    bills.push({
+      billIndex: r,
+      rowNum: r + 1,
+      kno,
+      paise,
+    });
+  }
+  return bills;
+}
+
+function canonicalSort(bills) {
+  return [...bills].sort((a, b) => a.paise - b.paise || a.rowNum - b.rowNum);
+}
+
+function comboKey(indices) {
+  return indices.join(",");
+}
+
+function buildCombos(bills, size, startIdx = 0) {
+  const results = [];
+  const n = bills.length;
+  const rec = (pos, left, picked) => {
+    if (left === 0) {
+      let sum = 0;
+      for (const i of picked) sum += bills[i].paise;
+      results.push({ indices: picked.map((i) => bills[i].billIndex), localIdx: [...picked], sum });
+      return;
+    }
+    for (let i = pos; i <= n - left; i++) {
+      picked.push(i);
+      rec(i + 1, left - 1, picked);
+      picked.pop();
+    }
+  };
+  rec(startIdx, size, []);
+  return results;
+}
+
+function findOneGroupMITM(unusedSorted, k, targetPaise) {
+  const n = unusedSorted.length;
+  if (n < k) return null;
+  const leftSize = Math.floor(k / 2);
+  const rightSize = k - leftSize;
+  const leftMap = new Map();
+
+  const enumerate = (start, need, picked, store) => {
+    if (need === 0) {
+      let sum = 0;
+      const gidx = [];
+      for (const i of picked) {
+        sum += unusedSorted[i].paise;
+        gidx.push(unusedSorted[i].billIndex);
+      }
+      if (sum > targetPaise) return;
+      const key = sum;
+      const canon = [...gidx].sort((a, b) => a - b).join(",");
+      const existing = store.get(key);
+      if (!existing || canon < existing.canon) {
+        store.set(key, { picked: [...picked], gidx, canon });
+      }
+      return;
+    }
+    for (let i = start; i <= n - need; i++) {
+      picked.push(i);
+      enumerate(i + 1, need - 1, picked, store);
+      picked.pop();
+    }
+  };
+  enumerate(0, leftSize, [], leftMap);
+
+  const tryMatch = (start, need, picked) => {
+    if (need === 0) {
+      let sum = 0;
+      for (const i of picked) sum += unusedSorted[i].paise;
+      const left = leftMap.get(targetPaise - sum);
+      if (!left) return null;
+      for (const i of picked) {
+        if (left.picked.includes(i)) return null;
+      }
+      return [...left.gidx, ...picked.map((i) => unusedSorted[i].billIndex)].sort((a, b) => a - b);
+    }
+    for (let i = start; i <= n - need; i++) {
+      picked.push(i);
+      const found = tryMatch(i + 1, need - 1, picked);
+      if (found) return found;
+      picked.pop();
+    }
+    return null;
+  };
+  return tryMatch(0, rightSize, []);
+}
+
+function verifyGroups(groups, billByIndex, k, targetPaise) {
+  const used = new Set();
+  for (const g of groups) {
+    if (g.indices.length !== k) return false;
+    let sum = 0;
+    for (const idx of g.indices) {
+      if (used.has(idx)) return false;
+      used.add(idx);
+      sum += billByIndex.get(idx).paise;
+    }
+    if (sum !== targetPaise) return false;
+  }
+  return true;
+}
+
+function greedyGroups(bills, k, targetPaise) {
+  const billByIndex = new Map(bills.map((b) => [b.billIndex, b]));
+  let unused = canonicalSort(bills);
+  const groups = [];
+  while (unused.length >= k) {
+    const found = findOneGroupMITM(unused, k, targetPaise);
+    if (!found) break;
+    groups.push({ indices: found });
+    const rem = new Set(found);
+    unused = unused.filter((b) => !rem.has(b.billIndex));
+    unused = canonicalSort(unused);
+  }
+  return { groups, unused, billByIndex };
+}
+
+function tryFormGroupFromPool(pool, k, targetPaise) {
+  const sorted = canonicalSort(pool);
+  return findOneGroupMITM(sorted, k, targetPaise);
+}
+
+function swapOptimize(allBills, groups, unused, k, targetPaise) {
+  const billByIndex = new Map(allBills.map((b) => [b.billIndex, b]));
+  let improved = true;
+  while (improved) {
+    improved = false;
+    const unusedSet = new Set(unused.map((b) => b.billIndex));
+
+    for (let gi = 0; gi < groups.length && !improved; gi++) {
+      const g = groups[gi];
+      for (let ui = 0; ui < unused.length && !improved; ui++) {
+        const ub = unused[ui];
+        for (let sj = 0; sj < g.indices.length && !improved; sj++) {
+          const outIdx = g.indices[sj];
+          const newG = g.indices.filter((x) => x !== outIdx);
+          newG.push(ub.billIndex);
+          newG.sort((a, b) => a - b);
+          let sum = 0;
+          for (const idx of newG) sum += billByIndex.get(idx).paise;
+          if (sum !== targetPaise || newG.length !== k) continue;
+          const newUnused = unused.filter((b) => b.billIndex !== ub.billIndex);
+          newUnused.push(billByIndex.get(outIdx));
+          const extra = tryFormGroupFromPool(newUnused, k, targetPaise);
+          if (extra) {
+            groups[gi] = { indices: newG };
+            const remSet = new Set(extra);
+            unused = newUnused.filter((b) => !remSet.has(b.billIndex));
+            groups.push({ indices: extra });
+            improved = true;
+          }
+        }
+      }
+    }
+
+    for (let gi = 0; gi < groups.length && !improved; gi++) {
+      for (let gj = gi + 1; gj < groups.length && !improved; gj++) {
+        const g1 = groups[gi];
+        const g2 = groups[gj];
+        for (let a = 0; a < g1.indices.length && !improved; a++) {
+          for (let b = a + 1; b < g1.indices.length && !improved; b++) {
+            for (let c = 0; c < g2.indices.length && !improved; c++) {
+              for (let d = c + 1; d < g2.indices.length && !improved; d++) {
+                const out = new Set([g1.indices[a], g1.indices[b], g2.indices[c], g2.indices[d]]);
+                const ng1 = g1.indices.filter((x) => !out.has(x));
+                const ng2 = g2.indices.filter((x) => !out.has(x));
+                if (ng1.length !== k - 2 || ng2.length !== k - 2) continue;
+                const pool = [...unused, ...[...out].map((idx) => billByIndex.get(idx))];
+                const extra = tryFormGroupFromPool(pool, k, targetPaise);
+                if (!extra) continue;
+                const usedExtra = new Set(extra);
+                const after = pool.filter((b) => !usedExtra.has(b.billIndex));
+                const fill1 = tryFormGroupFromPool(after, k, targetPaise);
+                if (!fill1) continue;
+                const usedA = new Set([...usedExtra, ...fill1]);
+                const afterB = after.filter((b) => !usedA.has(b.billIndex));
+                const fill2 = tryFormGroupFromPool(afterB, k, targetPaise);
+                if (!fill2) continue;
+                groups[gi] = { indices: fill1 };
+                groups[gj] = { indices: fill2 };
+                groups.push({ indices: extra });
+                const allGrouped = new Set(groups.flatMap((gr) => gr.indices));
+                unused = canonicalSort(allBills.filter((b) => !allGrouped.has(b.billIndex)));
+                improved = true;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  return { groups, unused };
+}
+
+function findMaxDisjointGroups(bills, k, targetPaise) {
+  const t0 = performance.now();
+  const sortedBills = canonicalSort(bills);
+  let { groups, unused, billByIndex } = greedyGroups(sortedBills, k, targetPaise);
+  ({ groups, unused } = swapOptimize(sortedBills, groups, unused, k, targetPaise));
+  unused = canonicalSort(unused);
+  if (!verifyGroups(groups, billByIndex, k, targetPaise)) {
+    throw new Error("Internal verification failed — groups are not exact disjoint partitions.");
+  }
+  state.lastSolveMs = Math.round(performance.now() - t0);
+  return { groups, remaining: unused };
+}
+
+function hashResult(groups, k, targetPaise) {
+  const parts = groups
+    .map((g) => [...g.indices].sort((a, b) => a - b).join("-"))
+    .sort()
+    .join("|");
+  const payload = `${k}:${targetPaise}:${parts}`;
+  let h = 2166136261;
+  for (let i = 0; i < payload.length; i++) {
+    h ^= payload.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return `GRP-${(h >>> 0).toString(16).toUpperCase().padStart(8, "0")}`;
+}
+
+function runGrouping(mode) {
+  const k = parseInt($("billsPerGroup").value, 10);
+  const targetRupees = Number($("groupTotal").value);
+  if (!Number.isFinite(k) || k < 1 || k > 20) {
+    alert("Bills per group must be 1–20");
+    return;
+  }
+  if (!Number.isFinite(targetRupees) || targetRupees <= 0) {
+    alert("Enter a valid group total in ₹");
+    return;
+  }
+  const targetPaise = Math.round(targetRupees * 100);
+  const round =
+    mode === "remaining" && state.groups.length
+      ? Math.max(...state.groups.map((g) => g.round || 1)) + 1
+      : 1;
+
+  let pool =
+    mode === "remaining"
+      ? canonicalSort(state.remaining.length ? state.remaining : [])
+      : canonicalSort(state.validBills);
+
+  if (mode === "fresh") {
+    state.groups = [];
+    state.remaining = [];
+    pool = canonicalSort(state.validBills);
+  }
+
+  if (pool.length < k) {
+    alert(`Not enough bills (${pool.length}) for group size ${k}`);
+    return;
+  }
+
+  const { groups, remaining } = findMaxDisjointGroups(pool, k, targetPaise);
+  const stamped = groups.map((g, i) => ({
+    ...g,
+    groupNo: state.groups.length + i + 1,
+    round,
+  }));
+  state.groups = mode === "remaining" ? [...state.groups, ...stamped] : stamped;
+  const used = new Set(state.groups.flatMap((g) => g.indices));
+  state.remaining = canonicalSort(state.validBills.filter((b) => !used.has(b.billIndex)));
+
+  const resultId = hashResult(
+    state.groups.map((g) => ({ indices: g.indices })),
+    k,
+    targetPaise
+  );
+  state.runLog.unshift({
+    time: new Date().toLocaleString(),
+    mode,
+    target: `${k} × ₹${targetRupees}`,
+    groups: stamped.length,
+    resultId,
+    ms: state.lastSolveMs,
+  });
+  renderDashboard(resultId, k, targetPaise);
+  $("btnRemaining").disabled = state.remaining.length < k;
+}
+
+function renderDashboard(resultId, k, targetPaise) {
+  const groupedCount = state.groups.reduce((s, g) => s + g.indices.length, 0);
+  const billByIndex = new Map(state.validBills.map((b) => [b.billIndex, b]));
+  $("kpiGroups").textContent = state.groups.length;
+  $("kpiGrouped").textContent = `${groupedCount} / ${state.validBills.length}`;
+  $("kpiRemaining").textContent = state.remaining.length;
+  $("kpiResultId").textContent = resultId;
+
+  $("logBody").innerHTML = state.runLog
+    .map(
+      (r) => `<tr class="border-b border-slate-200 text-sm">
+      <td class="py-1 pr-2">${r.time}</td>
+      <td class="py-1 pr-2">${r.mode}</td>
+      <td class="py-1 pr-2">${r.target}</td>
+      <td class="py-1 pr-2">${r.groups}</td>
+      <td class="py-1 font-mono text-indigo-700">${r.resultId}</td>
+      <td class="py-1">${r.ms}ms</td>
+    </tr>`
+    )
+    .join("");
+
+  const groupedHtml = state.groups
+    .map((g) => {
+      const rows = g.indices
+        .map((idx) => {
+          const b = billByIndex.get(idx);
+          return `<tr><td class="py-1">${g.groupNo}</td><td>${g.round}</td><td>${b.kno}</td><td>${b.rowNum}</td><td class="text-right">₹${paiseToRupee(b.paise)}</td></tr>`;
+        })
+        .join("");
+      const sum = g.indices.reduce((s, idx) => s + billByIndex.get(idx).paise, 0);
+      return `<details class="mb-2 rounded-lg border border-slate-200 bg-white p-3" open>
+        <summary class="cursor-pointer font-semibold text-indigo-800">Group ${g.groupNo} · Round ${g.round} · ${g.indices.length} bills · ₹${paiseToRupee(sum)}</summary>
+        <table class="mt-2 w-full text-sm"><thead><tr class="text-left text-slate-500"><th>#</th><th>Rd</th><th>KNO</th><th>Row</th><th>₹</th></tr></thead><tbody>${rows}</tbody></table>
+      </details>`;
+    })
+    .join("");
+  $("tabGrouped").innerHTML = groupedHtml || '<p class="text-slate-500">No groups yet.</p>';
+
+  $("tabRemaining").innerHTML =
+    `<table class="w-full text-sm"><thead><tr class="text-left text-slate-500 border-b"><th>Sr</th><th>KNO</th><th>Row</th><th class="text-right">₹</th></tr></thead><tbody>` +
+    state.remaining
+      .map(
+        (b, i) =>
+          `<tr class="border-b border-slate-100"><td>${i + 1}</td><td>${b.kno}</td><td>${b.rowNum}</td><td class="text-right">₹${paiseToRupee(b.paise)}</td></tr>`
+      )
+      .join("") +
+    `</tbody></table>`;
+}
+
+function exportWorkbook() {
+  if (!state.groups.length) {
+    alert("Run grouping first.");
+    return;
+  }
+  const k = parseInt($("billsPerGroup").value, 10);
+  const targetRupees = Number($("groupTotal").value);
+  const targetPaise = Math.round(targetRupees * 100);
+  const billByIndex = new Map(state.validBills.map((b) => [b.billIndex, b]));
+  const resultId = hashResult(
+    state.groups.map((g) => ({ indices: g.indices })),
+    k,
+    targetPaise
+  );
+
+  const groupedRows = [
+    ["Group No", "Round", "Bill Count", "KNO / Bill ID", "Original Row #", "Bill Amount (₹)"],
+  ];
+  let grandBills = 0;
+  let grandPaise = 0;
+  for (const g of state.groups) {
+    for (const idx of g.indices) {
+      const b = billByIndex.get(idx);
+      groupedRows.push([g.groupNo, g.round, g.indices.length, b.kno, b.rowNum, Number(paiseToRupee(b.paise))]);
+    }
+    const sum = g.indices.reduce((s, idx) => s + billByIndex.get(idx).paise, 0);
+    groupedRows.push([`Group ${g.groupNo} Total`, "", g.indices.length, "", "", Number(paiseToRupee(sum))]);
+    groupedRows.push([]);
+    grandBills += g.indices.length;
+    grandPaise += sum;
+  }
+  groupedRows.push(["GRAND TOTAL", "", grandBills, `${state.groups.length} groups`, "", Number(paiseToRupee(grandPaise))]);
+
+  const remRows = [["Sr No", "KNO / Bill ID", "Original Row #", "Bill Amount (₹)"]];
+  let remPaise = 0;
+  state.remaining.forEach((b, i) => {
+    remRows.push([i + 1, b.kno, b.rowNum, Number(paiseToRupee(b.paise))]);
+    remPaise += b.paise;
+  });
+
+  const summaryRows = [
+    ["Key", "Value"],
+    ["Source File", state.fileName],
+    ["Bills Per Group", k],
+    ["Target Group Amount (₹)", targetRupees],
+    ["Total Valid Bills", state.validBills.length],
+    ["Total Groups Formed", state.groups.length],
+    ["Total Grouped Bills", grandBills],
+    ["Total Grouped Amount (₹)", Number(paiseToRupee(grandPaise))],
+    ["Remaining Bills Count", state.remaining.length],
+    ["Remaining Amount (₹)", Number(paiseToRupee(remPaise))],
+    ["Deterministic Result ID", resultId],
+    ["Export Timestamp", new Date().toISOString()],
+    ["Solve Time (ms)", state.lastSolveMs],
+  ];
+
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(groupedRows), "Grouped_Bills");
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(remRows), "Remaining_Bills");
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(summaryRows), "Summary");
+  const fname = `Grouped_Bills_${targetRupees}_${k}Bills.xlsx`;
+  XLSX.writeFile(wb, fname);
+}
+
+function refreshPreview() {
+  const billByIndex = new Map();
+  state.validBills = parseMatrix(
+    state.rawMatrix,
+    state.knoCol,
+    state.amountCol,
+    state.dataStart,
+    state.useRowAsKno
+  );
+  const preview = state.rawMatrix.slice(state.dataStart, state.dataStart + 5);
+  const thead = state.columns
+    .map(
+      (c, i) =>
+        `<th class="px-2 py-1 text-left ${i === state.amountCol ? "bg-emerald-100" : i === state.knoCol && !state.useRowAsKno ? "bg-sky-100" : ""}">${c}${i === state.amountCol ? " (₹)" : i === state.knoCol ? " (KNO)" : ""}</th>`
+    )
+    .join("");
+  const tbody = preview
+    .map(
+      (row) =>
+        `<tr class="border-t">${state.columns
+          .map((_, i) => `<td class="px-2 py-1 text-sm">${row[i] ?? ""}</td>`)
+          .join("")}</tr>`
+    )
+    .join("");
+  $("previewTable").innerHTML = `<table class="w-full text-xs"><thead><tr>${thead}</tr></thead><tbody>${tbody}</tbody></table>`;
+  $("validCount").textContent = state.validBills.length;
+  populateColumnDropdowns();
+}
+
+function populateColumnDropdowns() {
+  const amt = $("amountColSelect");
+  const kno = $("knoColSelect");
+  amt.innerHTML = state.columns.map((c, i) => `<option value="${i}" ${i === state.amountCol ? "selected" : ""}>${c}</option>`).join("");
+  kno.innerHTML =
+    `<option value="-1" ${state.useRowAsKno ? "selected" : ""}>Auto Row #</option>` +
+    state.columns.map((c, i) => `<option value="${i}" ${!state.useRowAsKno && i === state.knoCol ? "selected" : ""}>${c}</option>`).join("");
+}
+
+function loadWorkbook(buffer, name) {
+  const data = new Uint8Array(buffer);
+  const wb = XLSX.read(data, { type: "array" });
+  const sheetName = wb.SheetNames[0];
+  const sheet = wb.Sheets[sheetName];
+  const matrix = stripMetadata(XLSX.utils.sheet_to_json(sheet, { header: 1, defval: "" }));
+  const { columns, dataStart } = matrixToColumns(matrix);
+  const det = detectColumns(matrix, dataStart, columns);
+  state.fileName = name;
+  state.sheetName = sheetName;
+  state.rawMatrix = matrix;
+  state.columns = columns;
+  state.dataStart = dataStart;
+  state.amountCol = det.amountCol;
+  state.knoCol = det.knoCol;
+  state.useRowAsKno = false;
+  state.groups = [];
+  state.remaining = [];
+  state.runLog = [];
+  $("fileMeta").classList.remove("hidden");
+  $("fileName").textContent = name;
+  $("sheetName").textContent = sheetName;
+  $("rowCount").textContent = matrix.length - dataStart;
+  refreshPreview();
+}
+
+function loadSample550() {
+  const amounts = [4200, 5800, 3100, 6900, 5000, 4500, 5500, 3800, 6200, 4000];
+  const matrix = [];
+  let kno = 320425025451n;
+  for (let i = 0; i < 550; i++) {
+    const amt = amounts[i % amounts.length] + (i % 7) * 100;
+    matrix.push([String(kno + BigInt(i)), amt]);
+  }
+  state.fileName = "Sample_550_Bills.xlsx";
+  state.sheetName = "Sheet1";
+  state.rawMatrix = stripMetadata(matrix);
+  state.columns = ["Column A", "Column B"];
+  state.dataStart = 0;
+  state.amountCol = 1;
+  state.knoCol = 0;
+  state.useRowAsKno = false;
+  state.groups = [];
+  state.remaining = [];
+  state.runLog = [];
+  $("fileMeta").classList.remove("hidden");
+  $("fileName").textContent = state.fileName;
+  $("sheetName").textContent = state.sheetName;
+  $("rowCount").textContent = "550";
+  refreshPreview();
+}
+
+function wireUI() {
+  const input = $("fileInput");
+  input.addEventListener("click", () => {
+    input.value = "";
+  });
+  input.addEventListener("change", async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const buf = await file.arrayBuffer();
+    loadWorkbook(buf, file.name);
+  });
+
+  const drop = $("dropZone");
+  drop.addEventListener("dragover", (e) => {
+    e.preventDefault();
+    drop.classList.add("border-indigo-500", "bg-indigo-50");
+  });
+  drop.addEventListener("dragleave", () => drop.classList.remove("border-indigo-500", "bg-indigo-50"));
+  drop.addEventListener("drop", async (e) => {
+    e.preventDefault();
+    drop.classList.remove("border-indigo-500", "bg-indigo-50");
+    const file = e.dataTransfer.files?.[0];
+    if (!file) return;
+    input.value = "";
+    const buf = await file.arrayBuffer();
+    loadWorkbook(buf, file.name);
+  });
+  drop.addEventListener("click", () => input.click());
+
+  $("amountColSelect").addEventListener("change", (e) => {
+    state.amountCol = parseInt(e.target.value, 10);
+    refreshPreview();
+  });
+  $("knoColSelect").addEventListener("change", (e) => {
+    const v = parseInt(e.target.value, 10);
+    state.useRowAsKno = v === -1;
+    if (!state.useRowAsKno) state.knoCol = v;
+    refreshPreview();
+  });
+
+  $("btnSample").addEventListener("click", loadSample550);
+  $("btnFresh").addEventListener("click", () => runGrouping("fresh"));
+  $("btnRemaining").addEventListener("click", () => runGrouping("remaining"));
+  $("btnDownload").addEventListener("click", exportWorkbook);
+
+  document.querySelectorAll("[data-tab]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll("[data-tab]").forEach((b) => b.classList.remove("tab-active"));
+      document.querySelectorAll("[data-panel]").forEach((p) => p.classList.add("hidden"));
+      btn.classList.add("tab-active");
+      $(btn.dataset.tab).classList.remove("hidden");
+    });
+  });
+
+  if (window.lucide) lucide.createIcons();
+}
+
+document.addEventListener("DOMContentLoaded", wireUI);

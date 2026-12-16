@@ -1,0 +1,12 @@
+version: "1"
+
+services:
+  - type: web
+    name: bill-grouping-client
+    runtime: docker
+    plan: free
+    region: oregon
+    branch: main
+    dockerfilePath: ./bill-grouping-web/Dockerfile
+    dockerContext: ./bill-grouping-web
+    healthCheckPath: /
