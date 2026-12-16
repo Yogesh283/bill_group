@@ -423,7 +423,24 @@ function loadXlsxScript() {
   });
 }
 
-function runGrouping(mode) {
+function runGroupingInWorker(bills, k, targetPaise) {
+  return new Promise((resolve, reject) => {
+    const worker = new Worker("grouping-worker.js");
+    worker.onmessage = (event) => {
+      worker.terminate();
+      const data = event.data;
+      if (data?.error) reject(new Error(data.error));
+      else resolve(data);
+    };
+    worker.onerror = (err) => {
+      worker.terminate();
+      reject(err);
+    };
+    worker.postMessage({ bills, k, targetPaise });
+  });
+}
+
+async function runGrouping(mode) {
   const k = parseInt($("billsPerGroup").value, 10);
   const targetRupees = Number($("groupTotal").value);
   if (!Number.isFinite(k) || k < 1 || k > 20) {
@@ -456,11 +473,20 @@ function runGrouping(mode) {
     return;
   }
 
-  setBusy(true, "Grouping… please wait");
+  setBusy(true, "Grouping… (background worker)");
   let groups;
   let remaining;
+  let solveMs = 0;
   try {
-    ({ groups, remaining } = findMaxDisjointGroups(pool, k, targetPaise));
+    const out = await runGroupingInWorker(pool, k, targetPaise);
+    groups = out.groups;
+    remaining = out.remaining;
+    solveMs = out.solveMs ?? 0;
+    state.lastSolveMs = solveMs;
+  } catch (err) {
+    setBusy(false);
+    alert(err?.message || "Grouping failed");
+    return;
   } finally {
     setBusy(false);
   }
@@ -751,10 +777,10 @@ function wireUI() {
 
   $("btnSample").addEventListener("click", loadSample550);
   $("btnFresh").addEventListener("click", () => {
-    setTimeout(() => runGrouping("fresh"), 10);
+    void runGrouping("fresh");
   });
   $("btnRemaining").addEventListener("click", () => {
-    setTimeout(() => runGrouping("remaining"), 10);
+    void runGrouping("remaining");
   });
   $("btnDownload").addEventListener("click", exportWorkbook);
 
