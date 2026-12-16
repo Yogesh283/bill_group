@@ -30,7 +30,7 @@ from matching_engine import (
 
 _APP_DIR = Path(__file__).resolve().parent
 _LOGO_PATH = _APP_DIR / "assets" / "paymk_logo.png"
-MAX_AUTO_SECONDS = 90
+MAX_AUTO_SECONDS = 180
 
 
 _WHATSAPP_LOGO = Path(
@@ -71,7 +71,7 @@ def _parse_bill_sizes(text: str) -> tuple[int, ...]:
 
 def _auto_time_limit(row_count: int) -> int:
     rows = max(1, int(row_count))
-    return min(MAX_AUTO_SECONDS, max(35, 22 + rows // 8))
+    return min(MAX_AUTO_SECONDS, max(60, 30 + rows // 5))
 
 
 def _progress_caption(message: str, fraction: float, time_limit: int, *, elapsed: float | None = None) -> str:
@@ -497,7 +497,7 @@ def main() -> None:
         }
         .paymk-logo--sidebar {
             width: 100%;
-            max-width: 200px;
+            max-width: 96px;
         }
         .main-hero {
             margin: 0.25rem 0 1.1rem 0;
@@ -548,9 +548,17 @@ def main() -> None:
         st.info("बाएँ पैनल से Excel अपलोड करें, bill count और amount भरें, फिर **Run grouping** दबाएँ।")
         return
 
-    file_bytes = uploaded.getvalue()
+    fresh_bytes = uploaded.getvalue()
+    if fresh_bytes:
+        st.session_state["excel_bytes"] = fresh_bytes
+        st.session_state["excel_name"] = uploaded.name
+    file_bytes = st.session_state.get("excel_bytes") or fresh_bytes
+    excel_name = st.session_state.get("excel_name") or uploaded.name
+    if not file_bytes:
+        st.error("Excel फ़ाइल दुबारा चुनें — upload buffer खाली है।")
+        return
     file_digest = hashlib.sha256(file_bytes).hexdigest()
-    file_token = (file_digest, uploaded.name)
+    file_token = (file_digest, excel_name)
     if st.session_state.get("file_token") != file_token:
         st.session_state["file_token"] = file_token
         st.session_state.pop("pack", None)
@@ -558,7 +566,7 @@ def main() -> None:
 
     with st.spinner("Excel load ho rahi hai…"):
         try:
-            table = load_excel(file_bytes, uploaded.name)
+            table = load_excel(file_bytes, excel_name)
         except ValueError as exc:
             st.error(str(exc))
             return
@@ -573,7 +581,7 @@ def main() -> None:
     m1, m2, m3 = st.columns(3)
     m1.metric("Rows", f"{len(table):,}")
     m2.metric("Valid amounts", f"{valid_count:,}")
-    m3.metric("File", uploaded.name)
+    m3.metric("File", excel_name)
 
     if submitted:
         pack = None
@@ -605,7 +613,7 @@ def main() -> None:
             match_table, skipped, _invalid = filter_matchable_rows(table, amount_column)
             pack = _run_match(
                 match_table,
-                uploaded.name,
+                excel_name,
                 bill_column,
                 amount_column,
                 customer_column,
@@ -724,8 +732,12 @@ def _show_results(pack: dict) -> None:
     ).hexdigest()[:12]
     st.caption(
         f"Result ID: {group_sig} · solver limit {int(result.time_limit_seconds)}s · "
-        "Same Excel + 5 bills + ₹25,000 par dobara click = yahi result (cache)."
+        "Same Excel + same bill count + same amount = हमेशा same groups."
     )
+    preview = _grouping_preview_frame(result)
+    if not preview.empty:
+        st.subheader("Excel preview (download se pehle)")
+        st.dataframe(preview, use_container_width=True, height=420)
     workbook = build_workbook(
         result,
         customer_column=pack.get("customer_column"),
@@ -740,6 +752,42 @@ def _show_results(pack: dict) -> None:
         type="primary",
         width="stretch",
     )
+
+
+def _grouping_preview_frame(result) -> pd.DataFrame:
+    table = result.table
+    amount_column = result.amount_column
+    bill_column = result.bill_column or ""
+    rows: list[dict[str, object]] = []
+    for group in sorted(result.groups, key=lambda item: item.group_id):
+        running = 0.0
+        for index in sorted(group.row_indices):
+            row = table.iloc[int(index)]
+            amount = result.amounts_by_row.get(index, row[amount_column])
+            kno = ""
+            if bill_column and bill_column in table.columns:
+                kno = row[bill_column]
+            rows.append(
+                {
+                    "Group": group.group_id,
+                    "KNO": kno,
+                    "Amount": float(amount) if amount is not None else None,
+                    "Line": "bill",
+                }
+            )
+            running += float(amount)
+        rows.append(
+            {
+                "Group": group.group_id,
+                "KNO": "",
+                "Amount": round(running, 2),
+                "Line": "group total",
+            }
+        )
+    if not rows:
+        return pd.DataFrame(columns=["Group", "KNO", "Amount", "Line"])
+    frame = pd.DataFrame(rows)
+    return frame[["Group", "KNO", "Amount", "Line"]]
 
 
 def _name_three_data_columns(table: pd.DataFrame) -> pd.DataFrame:

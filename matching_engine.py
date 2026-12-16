@@ -23,6 +23,7 @@ TWO_PLACES = Decimal("0.01")
 FLOAT_NOISE_LIMIT = Decimal("0.001")
 MAX_PAISE = 10**15
 ProgressCallback = Callable[[float, str], None]
+_REPEAT_GROUP_CACHE: dict[tuple, "_UniformGroupPack"] = {}
 
 
 def _configure_deterministic_solver(solver: cp_model.CpSolver, seconds: float) -> None:
@@ -34,7 +35,16 @@ def _configure_deterministic_solver(solver: cp_model.CpSolver, seconds: float) -
 
 def _solver_attempt_budget(total_seconds: float, max_groups: int) -> float:
     probes = max(5, max(1, max_groups).bit_length() + 4)
-    return max(4.0, float(total_seconds) / probes)
+    return max(6.0, float(total_seconds) / probes)
+
+
+def _repeat_group_cache_key(
+    amounts_by_row: dict[int, Decimal],
+    allowed_sizes: tuple[int, ...],
+    paise: int,
+) -> tuple:
+    bills = tuple(sorted((index, int(_amount_to_paise(amount))) for index, amount in amounts_by_row.items()))
+    return bills, allowed_sizes, int(paise)
 _ONE_NUMBER = re.compile(
     r"[₹$€]?(?:Rs\.?|INR|USD|EUR)?\(?"
     r"[+-]?(?:\d{1,3}(?:,\d{3})+|\d{1,3}(?:,\d{2})+,\d{3}|\d+)"
@@ -341,13 +351,20 @@ def match_repeated_groups(
             0.25,
             f"Maximizing groups ({size_text}) totaling {format_amount(amount)}",
         )
-        pack = _max_variable_size_groups_joint(
-            amount_groups,
-            allowed_sizes,
-            paise,
-            float(time_limit_seconds),
-            progress,
-        )
+        cache_key = _repeat_group_cache_key(amounts_by_row, allowed_sizes, paise)
+        cached = _REPEAT_GROUP_CACHE.get(cache_key)
+        if cached is not None and cached.assignment:
+            pack = cached
+        else:
+            pack = _max_variable_size_groups_joint(
+                amount_groups,
+                allowed_sizes,
+                paise,
+                float(time_limit_seconds),
+                progress,
+            )
+            if pack.assignment:
+                _REPEAT_GROUP_CACHE[cache_key] = pack
         assignment = pack.assignment
         solutions_seen = pack.solutions_seen
         timed_out = pack.timed_out
@@ -1662,7 +1679,27 @@ def _max_uniform_groups_joint(
             continue
         if timed:
             timed_out = True
+            break
         high = mid - 1
+
+    probe_k = best_k + 1
+    while probe_k <= max_groups and time.perf_counter() < deadline:
+        if progress is not None:
+            progress(0.55, f"Verifying {probe_k} groups")
+        slice_seconds = max(attempt_seconds, deadline - time.perf_counter())
+        ok, assignment, seen, solved_name, timed = _try_k_uniform_groups_stable(
+            amount_groups, bill_count, paise, probe_k, slice_seconds
+        )
+        solutions_seen += seen
+        if ok and assignment:
+            best_k = probe_k
+            best_assignment = assignment
+            status_name = solved_name
+            probe_k += 1
+            continue
+        if timed:
+            timed_out = True
+        break
 
     if best_k == 0 and time.perf_counter() < deadline:
         ok, assignment, seen, solved_name, timed = _try_k_uniform_groups_stable(
@@ -1676,7 +1713,20 @@ def _max_uniform_groups_joint(
         if timed:
             timed_out = True
 
-    if time.perf_counter() >= deadline - 0.05 and low <= high:
+    if best_k > 0 and time.perf_counter() < deadline:
+        left = max(0.5, deadline - time.perf_counter())
+        ok, assignment, seen, solved_name, timed = _try_k_uniform_groups_stable(
+            amount_groups, bill_count, paise, best_k, left
+        )
+        solutions_seen += seen
+        if ok and assignment:
+            best_assignment = assignment
+            status_name = solved_name
+            timed_out = False
+        elif timed:
+            timed_out = True
+
+    if time.perf_counter() >= deadline - 0.05 and probe_k <= max_groups:
         timed_out = True
 
     return _UniformGroupPack(best_assignment, solutions_seen, timed_out, status_name)
@@ -1810,7 +1860,27 @@ def _max_variable_size_groups_joint(
             continue
         if timed:
             timed_out = True
+            break
         high = mid - 1
+
+    probe_k = best_k + 1
+    while probe_k <= max_groups and time.perf_counter() < deadline:
+        if progress is not None:
+            progress(0.55, f"Verifying {probe_k} groups")
+        slice_seconds = max(attempt_seconds, deadline - time.perf_counter())
+        ok, assignment, seen, solved_name, timed = _try_k_variable_size_groups_stable(
+            amount_groups, allowed_sizes, paise, probe_k, slice_seconds
+        )
+        solutions_seen += seen
+        if ok and assignment:
+            best_k = probe_k
+            best_assignment = assignment
+            status_name = solved_name
+            probe_k += 1
+            continue
+        if timed:
+            timed_out = True
+        break
 
     if best_k == 0 and time.perf_counter() < deadline:
         ok, assignment, seen, solved_name, timed = _try_k_variable_size_groups_stable(
@@ -1824,7 +1894,20 @@ def _max_variable_size_groups_joint(
         if timed:
             timed_out = True
 
-    if time.perf_counter() >= deadline - 0.05 and low <= high:
+    if best_k > 0 and time.perf_counter() < deadline:
+        left = max(0.5, deadline - time.perf_counter())
+        ok, assignment, seen, solved_name, timed = _try_k_variable_size_groups_stable(
+            amount_groups, allowed_sizes, paise, best_k, left
+        )
+        solutions_seen += seen
+        if ok and assignment:
+            best_assignment = assignment
+            status_name = solved_name
+            timed_out = False
+        elif timed:
+            timed_out = True
+
+    if time.perf_counter() >= deadline - 0.05 and probe_k <= max_groups:
         timed_out = True
 
     return _UniformGroupPack(best_assignment, solutions_seen, timed_out, status_name)

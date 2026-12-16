@@ -303,5 +303,63 @@ class GroupingTests(unittest.TestCase):
         self.assertEqual(account_all_group_rows(run), [])
 
 
+class StreamlitMatchingTests(unittest.TestCase):
+    def test_repeated_groups_are_stable(self):
+        import pandas as pd
+
+        from matching_engine import _REPEAT_GROUP_CACHE, match_repeated_groups, parse_money
+
+        frame = pd.DataFrame(
+            {
+                "KNO": [f"K{i}" for i in range(20)],
+                "Amount": [5000] * 20,
+            }
+        )
+        amount, paise, _ = parse_money(25000)
+        _REPEAT_GROUP_CACHE.clear()
+        group_counts: list[int] = []
+        for _ in range(5):
+            result = match_repeated_groups(
+                frame,
+                "KNO",
+                "Amount",
+                5,
+                amount,
+                paise,
+                time_limit_seconds=90,
+            )
+            group_counts.append(len(result.groups))
+        self.assertEqual(group_counts, [4] * 5)
+
+    def test_user_workbook_streamlit_engine_stable(self):
+        if not USER_MATCHING_FILE.exists():
+            self.skipTest("bill_amount_matching (3).xlsx is not on this machine")
+        import pandas as pd
+
+        from matching_engine import _REPEAT_GROUP_CACHE, filter_matchable_rows, match_repeated_groups, parse_money
+        from app import load_excel
+
+        _REPEAT_GROUP_CACHE.clear()
+        table = load_excel(USER_MATCHING_FILE.read_bytes(), USER_MATCHING_FILE.name)
+        amount_column = "Amount" if "Amount" in table.columns else str(table.columns[1])
+        match_table, *_ = filter_matchable_rows(table, amount_column)
+        bill_column = "KNO" if "KNO" in match_table.columns else None
+        amount, paise, _ = parse_money(25000)
+        counts: list[int] = []
+        for _ in range(3):
+            result = match_repeated_groups(
+                match_table,
+                bill_column,
+                amount_column,
+                5,
+                amount,
+                paise,
+                time_limit_seconds=120,
+            )
+            counts.append(len(result.groups))
+        self.assertEqual(len(set(counts)), 1)
+        self.assertGreaterEqual(counts[0], 1)
+
+
 if __name__ == "__main__":
     unittest.main()
