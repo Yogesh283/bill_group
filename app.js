@@ -7,6 +7,7 @@ const state = {
   columns: [],
   amountCol: 0,
   knoCol: 0,
+  deptCol: -1,
   useRowAsKno: false,
   allRows: [],
   validBills: [],
@@ -123,21 +124,51 @@ function detectColumns(matrix, dataStart, labels) {
       }
     }
   }
-  return { knoCol, amountCol };
+  let deptCol = -1;
+  let bestDept = -1;
+  const deptHints = /department|subdivision|distributor|discom|vibhag|division|circle|company|jdvvnl|name/i;
+  for (let c = 0; c < cols; c++) {
+    if (c === knoCol || c === amountCol) continue;
+    const label = labels[c] || "";
+    let score = 0;
+    if (deptHints.test(label)) score += 8;
+    let texty = 0;
+    let total = 0;
+    for (const row of sample) {
+      const s = String(row[c] ?? "").trim();
+      if (!s) continue;
+      total += 1;
+      if (cleanAmount(s) === null && !/^\d{9,15}$/.test(s.replace(/\D/g, ""))) texty += 1;
+    }
+    if (total > 0) score += Math.round((texty / total) * 5);
+    if (score > bestDept) {
+      bestDept = score;
+      deptCol = c;
+    }
+  }
+  if (bestDept < 3) deptCol = -1;
+  return { knoCol, amountCol, deptCol };
 }
 
-function parseMatrix(matrix, knoCol, amountCol, dataStart, useRowAsKno) {
+function parseMatrix(matrix, knoCol, amountCol, dataStart, useRowAsKno, deptCol) {
+  const width = state.columns.length;
   const bills = [];
   for (let r = dataStart; r < matrix.length; r++) {
     const row = matrix[r];
     const paise = cleanAmount(row[amountCol]);
     if (paise === null || paise <= 0) continue;
     let kno = useRowAsKno ? String(r + 1) : String(row[knoCol] ?? "").trim() || `R${r + 1}`;
+    const rowCells = [];
+    for (let c = 0; c < width; c++) rowCells[c] = row[c] ?? "";
+    const dept =
+      deptCol >= 0 ? String(row[deptCol] ?? "").trim() : "";
     bills.push({
       billIndex: r,
       rowNum: r + 1,
       kno,
+      dept,
       paise,
+      rowCells,
     });
   }
   return bills;
@@ -542,31 +573,84 @@ function renderDashboard(resultId, k, targetPaise) {
       const rows = g.indices
         .map((idx) => {
           const b = billByIndex.get(idx);
-          return `<tr><td class="py-1">${g.groupNo}</td><td>${g.round}</td><td>${b.kno}</td><td>${b.rowNum}</td><td class="text-right">₹${paiseToRupee(b.paise)}</td></tr>`;
+          const deptCell = state.deptCol >= 0 ? `<td>${b.dept || ""}</td>` : "";
+          return `<tr><td class="py-1">${g.groupNo}</td><td>${g.round}</td><td>${b.kno}</td>${deptCell}<td>${b.rowNum}</td><td class="text-right">₹${paiseToRupee(b.paise)}</td></tr>`;
         })
         .join("");
       const sum = g.indices.reduce((s, idx) => s + billByIndex.get(idx).paise, 0);
       return `<details class="mb-2 rounded-lg border border-slate-200 bg-white p-3" open>
         <summary class="cursor-pointer font-semibold text-indigo-800">Group ${g.groupNo} · Round ${g.round} · ${g.indices.length} bills · ₹${paiseToRupee(sum)}</summary>
-        <table class="mt-2 w-full text-sm"><thead><tr class="text-left text-slate-500"><th>#</th><th>Rd</th><th>KNO</th><th>Row</th><th>₹</th></tr></thead><tbody>${rows}</tbody></table>
+        <table class="mt-2 w-full text-sm"><thead><tr class="text-left text-slate-500"><th>#</th><th>Rd</th><th>KNO</th>${state.deptCol >= 0 ? "<th>Dept</th>" : ""}<th>Row</th><th>₹</th></tr></thead><tbody>${rows}</tbody></table>
       </details>`;
     })
     .join("");
   $("tabGrouped").innerHTML = groupedHtml || '<p class="text-slate-500">No groups yet.</p>';
 
   $("tabRemaining").innerHTML =
-    `<table class="w-full text-sm"><thead><tr class="text-left text-slate-500 border-b"><th>Sr</th><th>KNO</th><th>Row</th><th class="text-right">₹</th></tr></thead><tbody>` +
+    `<table class="w-full text-sm"><thead><tr class="text-left text-slate-500 border-b"><th>Sr</th><th>KNO</th>${state.deptCol >= 0 ? "<th>Dept</th>" : ""}<th>Row</th><th class="text-right">₹</th></tr></thead><tbody>` +
     state.remaining
       .map(
         (b, i) =>
-          `<tr class="border-b border-slate-100"><td>${i + 1}</td><td>${b.kno}</td><td>${b.rowNum}</td><td class="text-right">₹${paiseToRupee(b.paise)}</td></tr>`
+          `<tr class="border-b border-slate-100"><td>${i + 1}</td><td>${b.kno}</td>${state.deptCol >= 0 ? `<td>${b.dept || ""}</td>` : ""}<td>${b.rowNum}</td><td class="text-right">₹${paiseToRupee(b.paise)}</td></tr>`
       )
       .join("") +
     `</tbody></table>`;
 }
 
+function exportExtraColumnIndexes() {
+  const reserved = new Set([state.amountCol, state.knoCol]);
+  if (state.deptCol >= 0) reserved.add(state.deptCol);
+  return state.columns.map((_, i) => i).filter((i) => !reserved.has(i));
+}
+
+function exportHeaderRow() {
+  const hasDept = state.deptCol >= 0;
+  const header = ["KNO"];
+  if (hasDept) header.push("Department / Vibhag");
+  header.push("Bill Amount (₹)");
+  for (const i of exportExtraColumnIndexes()) header.push(state.columns[i]);
+  return header;
+}
+
+function exportBillRow(bill) {
+  const hasDept = state.deptCol >= 0;
+  const row = [bill.kno];
+  if (hasDept) row.push(bill.dept || "");
+  row.push(Number(paiseToRupee(bill.paise)));
+  for (const i of exportExtraColumnIndexes()) row.push(bill.rowCells?.[i] ?? "");
+  return row;
+}
+
+function buildBillGroupsSheetAoa() {
+  const billByIndex = new Map(state.validBills.map((b) => [b.billIndex, b]));
+  const rows = [];
+
+  for (const g of state.groups) {
+    rows.push([`Group ${g.groupNo}`]);
+    rows.push(exportHeaderRow());
+    for (const idx of [...g.indices].sort((a, b) => a - b)) {
+      rows.push(exportBillRow(billByIndex.get(idx)));
+    }
+    const sumPaise = g.indices.reduce((s, idx) => s + billByIndex.get(idx).paise, 0);
+    rows.push([`Group ${g.groupNo} Total`, `${g.indices.length} Bills`, Number(paiseToRupee(sumPaise))]);
+    rows.push([]);
+  }
+
+  const leftCount = state.remaining.length;
+  rows.push([`Remaining Bills (Leftover) — ${leftCount}`]);
+  rows.push(exportHeaderRow());
+  for (const bill of state.remaining) {
+    rows.push(exportBillRow(bill));
+  }
+  return rows;
+}
+
 async function exportWorkbook() {
-  if (!state.groups.length) {
+  if (!state.validBills.length) {
+    alert("Upload a file first.");
+    return;
+  }
+  if (!state.groups.length && !state.remaining.length) {
     alert("Run grouping first.");
     return;
   }
@@ -578,59 +662,9 @@ async function exportWorkbook() {
   }
   const k = parseInt($("billsPerGroup").value, 10);
   const targetRupees = Number($("groupTotal").value);
-  const targetPaise = Math.round(targetRupees * 100);
-  const billByIndex = new Map(state.validBills.map((b) => [b.billIndex, b]));
-  const resultId = hashResult(
-    state.groups.map((g) => ({ indices: g.indices })),
-    k,
-    targetPaise
-  );
-
-  const groupedRows = [
-    ["Group No", "Round", "Bill Count", "KNO / Bill ID", "Original Row #", "Bill Amount (₹)"],
-  ];
-  let grandBills = 0;
-  let grandPaise = 0;
-  for (const g of state.groups) {
-    for (const idx of g.indices) {
-      const b = billByIndex.get(idx);
-      groupedRows.push([g.groupNo, g.round, g.indices.length, b.kno, b.rowNum, Number(paiseToRupee(b.paise))]);
-    }
-    const sum = g.indices.reduce((s, idx) => s + billByIndex.get(idx).paise, 0);
-    groupedRows.push([`Group ${g.groupNo} Total`, "", g.indices.length, "", "", Number(paiseToRupee(sum))]);
-    groupedRows.push([]);
-    grandBills += g.indices.length;
-    grandPaise += sum;
-  }
-  groupedRows.push(["GRAND TOTAL", "", grandBills, `${state.groups.length} groups`, "", Number(paiseToRupee(grandPaise))]);
-
-  const remRows = [["Sr No", "KNO / Bill ID", "Original Row #", "Bill Amount (₹)"]];
-  let remPaise = 0;
-  state.remaining.forEach((b, i) => {
-    remRows.push([i + 1, b.kno, b.rowNum, Number(paiseToRupee(b.paise))]);
-    remPaise += b.paise;
-  });
-
-  const summaryRows = [
-    ["Key", "Value"],
-    ["Source File", state.fileName],
-    ["Bills Per Group", k],
-    ["Target Group Amount (₹)", targetRupees],
-    ["Total Valid Bills", state.validBills.length],
-    ["Total Groups Formed", state.groups.length],
-    ["Total Grouped Bills", grandBills],
-    ["Total Grouped Amount (₹)", Number(paiseToRupee(grandPaise))],
-    ["Remaining Bills Count", state.remaining.length],
-    ["Remaining Amount (₹)", Number(paiseToRupee(remPaise))],
-    ["Deterministic Result ID", resultId],
-    ["Export Timestamp", new Date().toISOString()],
-    ["Solve Time (ms)", state.lastSolveMs],
-  ];
-
+  const sheetRows = buildBillGroupsSheetAoa();
   const wb = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(groupedRows), "Grouped_Bills");
-  XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(remRows), "Remaining_Bills");
-  XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(summaryRows), "Summary");
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(sheetRows), "Bill_Groups");
   const fname = `Grouped_Bills_${targetRupees}_${k}Bills.xlsx`;
   XLSX.writeFile(wb, fname);
 }
@@ -642,13 +676,14 @@ function refreshPreview() {
     state.knoCol,
     state.amountCol,
     state.dataStart,
-    state.useRowAsKno
+    state.useRowAsKno,
+    state.deptCol
   );
   const preview = state.rawMatrix.slice(state.dataStart, state.dataStart + 5);
   const thead = state.columns
     .map(
       (c, i) =>
-        `<th class="px-2 py-1 text-left ${i === state.amountCol ? "bg-emerald-100" : i === state.knoCol && !state.useRowAsKno ? "bg-sky-100" : ""}">${c}${i === state.amountCol ? " (₹)" : i === state.knoCol ? " (KNO)" : ""}</th>`
+        `<th class="px-2 py-1 text-left ${i === state.amountCol ? "bg-emerald-100" : i === state.knoCol && !state.useRowAsKno ? "bg-sky-100" : i === state.deptCol ? "bg-amber-100" : ""}">${c}${i === state.amountCol ? " (₹)" : i === state.knoCol ? " (KNO)" : i === state.deptCol ? " (Dept)" : ""}</th>`
     )
     .join("");
   const tbody = preview
@@ -667,10 +702,16 @@ function refreshPreview() {
 function populateColumnDropdowns() {
   const amt = $("amountColSelect");
   const kno = $("knoColSelect");
+  const dept = $("deptColSelect");
   amt.innerHTML = state.columns.map((c, i) => `<option value="${i}" ${i === state.amountCol ? "selected" : ""}>${c}</option>`).join("");
   kno.innerHTML =
     `<option value="-1" ${state.useRowAsKno ? "selected" : ""}>Auto Row #</option>` +
     state.columns.map((c, i) => `<option value="${i}" ${!state.useRowAsKno && i === state.knoCol ? "selected" : ""}>${c}</option>`).join("");
+  if (dept) {
+    dept.innerHTML =
+      `<option value="-1" ${state.deptCol < 0 ? "selected" : ""}>None</option>` +
+      state.columns.map((c, i) => `<option value="${i}" ${i === state.deptCol ? "selected" : ""}>${c}</option>`).join("");
+  }
 }
 
 async function loadWorkbook(buffer, name) {
@@ -696,6 +737,7 @@ async function loadWorkbook(buffer, name) {
   state.dataStart = dataStart;
   state.amountCol = det.amountCol;
   state.knoCol = det.knoCol;
+  state.deptCol = det.deptCol ?? -1;
   state.useRowAsKno = false;
   state.groups = [];
   state.remaining = [];
@@ -714,15 +756,16 @@ function loadSample550() {
   const knoBase = 320425025451;
   for (let i = 0; i < 550; i++) {
     const amt = 4000;
-    matrix.push([String(knoBase + i), amt]);
+    matrix.push(["JDVVNL", String(knoBase + i), amt]);
   }
   state.fileName = "Sample_550_Bills.xlsx";
   state.sheetName = "Sheet1";
   state.rawMatrix = stripMetadata(matrix);
-  state.columns = ["Column A", "Column B"];
+  state.columns = ["Column A", "Column B", "Column C"];
   state.dataStart = 0;
-  state.amountCol = 1;
-  state.knoCol = 0;
+  state.amountCol = 2;
+  state.knoCol = 1;
+  state.deptCol = 0;
   state.useRowAsKno = false;
   state.groups = [];
   state.remaining = [];
@@ -772,6 +815,11 @@ function wireUI() {
     const v = parseInt(e.target.value, 10);
     state.useRowAsKno = v === -1;
     if (!state.useRowAsKno) state.knoCol = v;
+    refreshPreview();
+  });
+  $("deptColSelect")?.addEventListener("change", (e) => {
+    const v = parseInt(e.target.value, 10);
+    state.deptCol = v;
     refreshPreview();
   });
 
