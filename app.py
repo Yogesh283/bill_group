@@ -22,6 +22,7 @@ import streamlit as st
 
 from excel_export import build_workbook
 from matching_engine import (
+    MATCHING_ENGINE_VERSION,
     count_valid_bills,
     filter_matchable_rows,
     match_repeated_groups,
@@ -595,7 +596,7 @@ def main() -> None:
         if money_error or paise is None or paise <= 0:
             st.error(f"Group total valid nahi hai: {money_error or 'invalid'}")
             bill_count = 0
-        run_key = (file_token, bill_sizes, int(paise) if paise else 0)
+        run_key = (MATCHING_ENGINE_VERSION, file_token, bill_sizes, int(paise) if paise else 0)
         if (
             bill_count
             and valid_count >= bill_count

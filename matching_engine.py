@@ -24,13 +24,19 @@ FLOAT_NOISE_LIMIT = Decimal("0.001")
 MAX_PAISE = 10**15
 ProgressCallback = Callable[[float, str], None]
 _REPEAT_GROUP_CACHE: dict[tuple, "_UniformGroupPack"] = {}
+# Bump when solver model or extraction changes so UI / in-process caches invalidate.
+MATCHING_ENGINE_VERSION = 4
+
+
+def _configure_cp_sat_solver(solver: cp_model.CpSolver, seconds: float) -> None:
+    solver.parameters.max_time_in_seconds = max(0.08, seconds)
+    solver.parameters.num_search_workers = 4
+    solver.parameters.random_seed = 1
+    solver.parameters.cp_model_probing_level = 1
 
 
 def _configure_deterministic_solver(solver: cp_model.CpSolver, seconds: float) -> None:
-    solver.parameters.max_time_in_seconds = max(0.08, seconds)
-    solver.parameters.num_search_workers = 1
-    solver.parameters.random_seed = 1
-    solver.parameters.cp_model_probing_level = 1
+    _configure_cp_sat_solver(solver, seconds)
 
 
 def _repeat_group_cache_key(
@@ -39,7 +45,7 @@ def _repeat_group_cache_key(
     paise: int,
 ) -> tuple:
     bills = tuple(sorted((index, int(_amount_to_paise(amount))) for index, amount in amounts_by_row.items()))
-    return bills, allowed_sizes, int(paise)
+    return MATCHING_ENGINE_VERSION, bills, allowed_sizes, int(paise)
 _ONE_NUMBER = re.compile(
     r"[₹$€]?(?:Rs\.?|INR|USD|EUR)?\(?"
     r"[+-]?(?:\d{1,3}(?:,\d{3})+|\d{1,3}(?:,\d{2})+,\d{3}|\d+)"
@@ -1613,38 +1619,47 @@ def _maximize_disjoint_groups_cp_sat(
     single_size = len(allowed_sizes) == 1
     fixed_count = allowed_sizes[0] if single_size else 0
 
-    bills: list[tuple[int, int]] = []
+    by_paise: dict[int, list[int]] = defaultdict(list)
+    bill_total = 0
     divisor = 0
     for row_index, amount in amounts_by_row.items():
         bill_paise = _amount_to_paise(amount)
         if bill_paise <= 0 or bill_paise > target_paise:
             continue
-        bills.append((row_index, bill_paise))
+        by_paise[bill_paise].append(row_index)
+        bill_total += 1
         divisor = gcd(divisor, bill_paise)
-    bills.sort(key=lambda item: item[0])
     divisor = divisor or 1
-    if target_paise % divisor != 0 or not bills:
+    if target_paise % divisor != 0 or bill_total == 0:
         return _UniformGroupPack({}, 0, False, "INFEASIBLE")
 
-    max_k = len(bills) // min_size
+    amount_buckets: list[tuple[int, list[int]]] = [
+        (paise_value, sorted(indices)) for paise_value, indices in sorted(by_paise.items())
+    ]
+
+    max_k = bill_total // min_size
     if max_k <= 0:
         return _UniformGroupPack({}, 0, False, "INFEASIBLE")
 
+    max_per_group = max(allowed_sizes)
+
     if progress is not None:
-        progress(0.32, f"Building model for up to {max_k} groups")
+        progress(0.32, f"Building compact model for up to {max_k} groups ({len(amount_buckets)} amounts)")
 
     model = cp_model.CpModel()
     active = [model.NewBoolVar(f"active_{slot}") for slot in range(max_k)]
     for slot in range(max_k - 1):
         model.Add(active[slot] >= active[slot + 1])
 
-    assign: dict[tuple[int, int], cp_model.IntVar] = {}
-    for bill_index in range(len(bills)):
+    use: dict[tuple[int, int], cp_model.IntVar] = {}
+    for amount_idx, (_paise_value, row_indices) in enumerate(amount_buckets):
+        available = len(row_indices)
+        cap = min(available, max_per_group)
         for slot in range(max_k):
-            assign[(bill_index, slot)] = model.NewBoolVar(f"x_{bill_index}_{slot}")
+            use[(amount_idx, slot)] = model.NewIntVar(0, cap, f"u_{amount_idx}_{slot}")
 
-    for bill_index in range(len(bills)):
-        model.Add(sum(assign[(bill_index, slot)] for slot in range(max_k)) <= 1)
+    for amount_idx, (_paise_value, row_indices) in enumerate(amount_buckets):
+        model.Add(sum(use[(amount_idx, slot)] for slot in range(max_k)) <= len(row_indices))
 
     size_domain = cp_model.Domain.FromValues(list(allowed_sizes))
     size_vars: list[cp_model.IntVar] = []
@@ -1652,10 +1667,12 @@ def _maximize_disjoint_groups_cp_sat(
         size_vars = [model.NewIntVarFromDomain(size_domain, f"size_{slot}") for slot in range(max_k)]
 
     for slot in range(max_k):
-        count_terms = [assign[(bill_index, slot)] for bill_index in range(len(bills))]
-        amount_terms = [assign[(bill_index, slot)] * bills[bill_index][1] for bill_index in range(len(bills))]
-        for bill_index in range(len(bills)):
-            model.Add(assign[(bill_index, slot)] <= active[slot])
+        count_terms = [use[(amount_idx, slot)] for amount_idx in range(len(amount_buckets))]
+        amount_terms = [
+            use[(amount_idx, slot)] * amount_buckets[amount_idx][0] for amount_idx in range(len(amount_buckets))
+        ]
+        for amount_idx, (_paise_value, row_indices) in enumerate(amount_buckets):
+            model.Add(use[(amount_idx, slot)] <= len(row_indices) * active[slot])
         if single_size:
             model.Add(sum(count_terms) == fixed_count).OnlyEnforceIf(active[slot])
             model.Add(sum(count_terms) == 0).OnlyEnforceIf(active[slot].Not())
@@ -1671,7 +1688,7 @@ def _maximize_disjoint_groups_cp_sat(
     if progress is not None:
         progress(0.5, "Maximizing groups (single OR-Tools solve)")
     solver = cp_model.CpSolver()
-    _configure_deterministic_solver(solver, time_limit_seconds)
+    _configure_cp_sat_solver(solver, time_limit_seconds)
     status = solver.Solve(model)
     status_name = solver.StatusName(status)
     timed_out = status == cp_model.UNKNOWN
@@ -1679,28 +1696,33 @@ def _maximize_disjoint_groups_cp_sat(
     if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
         return _UniformGroupPack({}, 1, timed_out, status_name)
 
+    pools = {paise_value: list(indices) for paise_value, indices in amount_buckets}
     assignment: dict[int, list[int]] = {}
     group_id = 1
     for slot in range(max_k):
         if not solver.Value(active[slot]):
             continue
-        row_indices = sorted(
-            bills[bill_index][0]
-            for bill_index in range(len(bills))
-            if solver.Value(assign[(bill_index, slot)])
-        )
-        total_paise = sum(
-            bills[bill_index][1]
-            for bill_index in range(len(bills))
-            if solver.Value(assign[(bill_index, slot)])
-        )
+        row_indices: list[int] = []
+        total_paise = 0
+        bill_count_in_group = 0
+        for amount_idx, (paise_value, _indices) in enumerate(amount_buckets):
+            need = solver.Value(use[(amount_idx, slot)])
+            if need <= 0:
+                continue
+            pool = pools[paise_value]
+            if need > len(pool):
+                return _UniformGroupPack({}, 1, False, "SOLVER_ERROR")
+            row_indices.extend(pool[:need])
+            del pool[:need]
+            total_paise += need * paise_value
+            bill_count_in_group += need
+        row_indices.sort()
         if total_paise != target_paise:
             return _UniformGroupPack({}, 1, False, "SOLVER_ERROR")
-        bill_total = len(row_indices)
         if single_size:
-            if bill_total != fixed_count:
+            if bill_count_in_group != fixed_count:
                 return _UniformGroupPack({}, 1, False, "SOLVER_ERROR")
-        elif bill_total not in allowed_sizes:
+        elif bill_count_in_group not in allowed_sizes:
             return _UniformGroupPack({}, 1, False, "SOLVER_ERROR")
         assignment[group_id] = row_indices
         group_id += 1
