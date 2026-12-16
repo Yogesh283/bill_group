@@ -10,6 +10,7 @@ The uploaded file is read into memory and is never modified.
 from __future__ import annotations
 
 import base64
+import hashlib
 import re
 import threading
 import time
@@ -547,7 +548,9 @@ def main() -> None:
         st.info("बाएँ पैनल से Excel अपलोड करें, bill count और amount भरें, फिर **Run grouping** दबाएँ।")
         return
 
-    file_token = (uploaded.name, uploaded.size)
+    file_bytes = uploaded.getvalue()
+    file_digest = hashlib.sha256(file_bytes).hexdigest()
+    file_token = (file_digest, uploaded.name)
     if st.session_state.get("file_token") != file_token:
         st.session_state["file_token"] = file_token
         st.session_state.pop("pack", None)
@@ -555,7 +558,7 @@ def main() -> None:
 
     with st.spinner("Excel load ho rahi hai…"):
         try:
-            table = load_excel(uploaded.getvalue(), uploaded.name)
+            table = load_excel(file_bytes, uploaded.name)
         except ValueError as exc:
             st.error(str(exc))
             return
@@ -598,6 +601,7 @@ def main() -> None:
                 "Check the Amount column or the sheet."
             )
         elif bill_count:
+            st.session_state.pop("pack", None)
             match_table, skipped, _invalid = filter_matchable_rows(table, amount_column)
             pack = _run_match(
                 match_table,
@@ -710,14 +714,17 @@ def _show_results(pack: dict) -> None:
         st.success(result.matching_status)
     else:
         st.warning(result.matching_status)
-    if result.timed_out and result.groups:
+    if result.timed_out:
         st.warning(
-            "Time limit ke karan poora optimize nahi ho paya. Settings same rakhein aur dubara Run karne par "
-            "zyada groups mil sakte hain — ab engine ek hi baar mein maximum groups dhoondhta hai."
+            "Time limit reach ho gayi — ho sakta hai aur groups ban sakte hon. "
+            "Same settings dubara Run karne par pehle wala cached result hi dikhega (naya random solve nahi)."
         )
+    group_sig = hashlib.sha256(
+        repr([tuple(sorted(g.row_indices)) for g in sorted(result.groups, key=lambda g: g.group_id)]).encode()
+    ).hexdigest()[:12]
     st.caption(
-        f"Solver limit: {int(result.time_limit_seconds)}s · "
-        "Har click par same file + same amount + same bill count = same groups (cache)."
+        f"Result ID: {group_sig} · solver limit {int(result.time_limit_seconds)}s · "
+        "Same Excel + 5 bills + ₹25,000 par dobara click = yahi result (cache)."
     )
     workbook = build_workbook(
         result,

@@ -23,6 +23,18 @@ TWO_PLACES = Decimal("0.01")
 FLOAT_NOISE_LIMIT = Decimal("0.001")
 MAX_PAISE = 10**15
 ProgressCallback = Callable[[float, str], None]
+
+
+def _configure_deterministic_solver(solver: cp_model.CpSolver, seconds: float) -> None:
+    solver.parameters.max_time_in_seconds = max(0.08, seconds)
+    solver.parameters.num_search_workers = 1
+    solver.parameters.random_seed = 1
+    solver.parameters.cp_model_probing_level = 1
+
+
+def _solver_attempt_budget(total_seconds: float, max_groups: int) -> float:
+    probes = max(5, max(1, max_groups).bit_length() + 4)
+    return max(4.0, float(total_seconds) / probes)
 _ONE_NUMBER = re.compile(
     r"[₹$€]?(?:Rs\.?|INR|USD|EUR)?\(?"
     r"[+-]?(?:\d{1,3}(?:,\d{3})+|\d{1,3}(?:,\d{2})+,\d{3}|\d+)"
@@ -1538,10 +1550,7 @@ def _try_k_uniform_groups(
             model.Add(sum(vars_for_amount) <= len(group.row_indices))
 
     solver = cp_model.CpSolver()
-    solver.parameters.max_time_in_seconds = max(0.08, time_limit_seconds)
-    solver.parameters.num_search_workers = max(1, min(4, os.cpu_count() or 1))
-    solver.parameters.random_seed = 1
-    solver.parameters.cp_model_probing_level = 1
+    _configure_deterministic_solver(solver, time_limit_seconds)
     status = solver.Solve(model)
     status_name = solver.StatusName(status)
     timed_out = status in (cp_model.UNKNOWN,)
@@ -1569,6 +1578,48 @@ def _try_k_uniform_groups(
     return True, assignment, 1, status_name, timed_out
 
 
+def _try_k_uniform_groups_stable(
+    amount_groups: list[_AmountGroup],
+    bill_count: int,
+    paise: int,
+    group_count: int,
+    attempt_seconds: float,
+) -> tuple[bool, dict[int, list[int]], int, str, bool]:
+    ok, assignment, seen, solved_name, timed = _try_k_uniform_groups(
+        amount_groups, bill_count, paise, group_count, attempt_seconds
+    )
+    if ok and assignment:
+        return ok, assignment, seen, solved_name, False
+    if not timed:
+        return ok, assignment, seen, solved_name, timed
+    retry = min(attempt_seconds * 2.5, 20.0)
+    ok2, assignment2, seen2, solved_name2, timed2 = _try_k_uniform_groups(
+        amount_groups, bill_count, paise, group_count, retry
+    )
+    return ok2, assignment2, seen + seen2, solved_name2, timed2
+
+
+def _try_k_variable_size_groups_stable(
+    amount_groups: list[_AmountGroup],
+    allowed_sizes: tuple[int, ...],
+    paise: int,
+    group_count: int,
+    attempt_seconds: float,
+) -> tuple[bool, dict[int, list[int]], int, str, bool]:
+    ok, assignment, seen, solved_name, timed = _try_k_variable_size_groups(
+        amount_groups, allowed_sizes, paise, group_count, attempt_seconds
+    )
+    if ok and assignment:
+        return ok, assignment, seen, solved_name, False
+    if not timed:
+        return ok, assignment, seen, solved_name, timed
+    retry = min(attempt_seconds * 2.5, 20.0)
+    ok2, assignment2, seen2, solved_name2, timed2 = _try_k_variable_size_groups(
+        amount_groups, allowed_sizes, paise, group_count, retry
+    )
+    return ok2, assignment2, seen + seen2, solved_name2, timed2
+
+
 def _max_uniform_groups_joint(
     amount_groups: list[_AmountGroup],
     bill_count: int,
@@ -1581,18 +1632,12 @@ def _max_uniform_groups_joint(
         return _UniformGroupPack({}, 0, False, "INFEASIBLE")
 
     deadline = time.perf_counter() + time_limit_seconds
+    attempt_seconds = _solver_attempt_budget(time_limit_seconds, max_groups)
     best_assignment: dict[int, list[int]] = {}
     best_k = 0
     solutions_seen = 0
     timed_out = False
     status_name = "INFEASIBLE"
-    hint_pool: dict[int, Decimal] = {}
-    for group in amount_groups:
-        for index in group.row_indices:
-            hint_pool[index] = paise_to_amount(group.paise)
-    _count_disjoint_groups(
-        hint_pool, bill_count, paise, min(2.0, max(0.4, time_limit_seconds * 0.12))
-    )
     low, high = 0, max_groups
 
     while low <= high and time.perf_counter() < deadline:
@@ -1602,9 +1647,11 @@ def _max_uniform_groups_joint(
             continue
         if progress is not None:
             progress(0.35, f"Checking {mid} groups together")
-        slice_seconds = max(0.12, min(8.0, (deadline - time.perf_counter()) / max(1.5, high.bit_length())))
-        ok, assignment, seen, solved_name, timed = _try_k_uniform_groups(
-            amount_groups, bill_count, paise, mid, slice_seconds
+        if time.perf_counter() >= deadline:
+            timed_out = True
+            break
+        ok, assignment, seen, solved_name, timed = _try_k_uniform_groups_stable(
+            amount_groups, bill_count, paise, mid, attempt_seconds
         )
         solutions_seen += seen
         if ok and assignment:
@@ -1615,14 +1662,11 @@ def _max_uniform_groups_joint(
             continue
         if timed:
             timed_out = True
-            if best_k > 0:
-                break
         high = mid - 1
 
     if best_k == 0 and time.perf_counter() < deadline:
-        slice_seconds = max(0.2, deadline - time.perf_counter())
-        ok, assignment, seen, solved_name, timed = _try_k_uniform_groups(
-            amount_groups, bill_count, paise, 1, slice_seconds
+        ok, assignment, seen, solved_name, timed = _try_k_uniform_groups_stable(
+            amount_groups, bill_count, paise, 1, attempt_seconds
         )
         solutions_seen += seen
         if ok and assignment:
@@ -1631,6 +1675,9 @@ def _max_uniform_groups_joint(
             status_name = solved_name
         if timed:
             timed_out = True
+
+    if time.perf_counter() >= deadline - 0.05 and low <= high:
+        timed_out = True
 
     return _UniformGroupPack(best_assignment, solutions_seen, timed_out, status_name)
 
@@ -1681,10 +1728,7 @@ def _try_k_variable_size_groups(
             model.Add(sum(vars_for_amount) <= len(group.row_indices))
 
     solver = cp_model.CpSolver()
-    solver.parameters.max_time_in_seconds = max(0.08, time_limit_seconds)
-    solver.parameters.num_search_workers = max(1, min(4, os.cpu_count() or 1))
-    solver.parameters.random_seed = 1
-    solver.parameters.cp_model_probing_level = 1
+    _configure_deterministic_solver(solver, time_limit_seconds)
     status = solver.Solve(model)
     status_name = solver.StatusName(status)
     timed_out = status in (cp_model.UNKNOWN,)
@@ -1736,13 +1780,12 @@ def _max_variable_size_groups_joint(
         return _UniformGroupPack({}, 0, False, "INFEASIBLE")
 
     deadline = time.perf_counter() + time_limit_seconds
+    attempt_seconds = _solver_attempt_budget(time_limit_seconds, max_groups)
     best_assignment: dict[int, list[int]] = {}
     best_k = 0
     solutions_seen = 0
     timed_out = False
     status_name = "INFEASIBLE"
-    for size in allowed_sizes:
-        _count_disjoint_groups(bill_pool, size, paise, min(2.0, max(0.4, time_limit_seconds * 0.12)))
     low, high = 0, max_groups
 
     while low <= high and time.perf_counter() < deadline:
@@ -1752,9 +1795,11 @@ def _max_variable_size_groups_joint(
             continue
         if progress is not None:
             progress(0.35, f"Checking {mid} groups together")
-        slice_seconds = max(0.12, min(8.0, (deadline - time.perf_counter()) / max(1.5, high.bit_length())))
-        ok, assignment, seen, solved_name, timed = _try_k_variable_size_groups(
-            amount_groups, allowed_sizes, paise, mid, slice_seconds
+        if time.perf_counter() >= deadline:
+            timed_out = True
+            break
+        ok, assignment, seen, solved_name, timed = _try_k_variable_size_groups_stable(
+            amount_groups, allowed_sizes, paise, mid, attempt_seconds
         )
         solutions_seen += seen
         if ok and assignment:
@@ -1765,14 +1810,11 @@ def _max_variable_size_groups_joint(
             continue
         if timed:
             timed_out = True
-            if best_k > 0:
-                break
         high = mid - 1
 
     if best_k == 0 and time.perf_counter() < deadline:
-        slice_seconds = max(0.2, deadline - time.perf_counter())
-        ok, assignment, seen, solved_name, timed = _try_k_variable_size_groups(
-            amount_groups, allowed_sizes, paise, 1, slice_seconds
+        ok, assignment, seen, solved_name, timed = _try_k_variable_size_groups_stable(
+            amount_groups, allowed_sizes, paise, 1, attempt_seconds
         )
         solutions_seen += seen
         if ok and assignment:
@@ -1781,6 +1823,9 @@ def _max_variable_size_groups_joint(
             status_name = solved_name
         if timed:
             timed_out = True
+
+    if time.perf_counter() >= deadline - 0.05 and low <= high:
+        timed_out = True
 
     return _UniformGroupPack(best_assignment, solutions_seen, timed_out, status_name)
 
