@@ -33,11 +33,6 @@ def _configure_deterministic_solver(solver: cp_model.CpSolver, seconds: float) -
     solver.parameters.cp_model_probing_level = 1
 
 
-def _solver_attempt_budget(total_seconds: float, max_groups: int) -> float:
-    probes = max(5, max(1, max_groups).bit_length() + 4)
-    return max(6.0, float(total_seconds) / probes)
-
-
 def _repeat_group_cache_key(
     amounts_by_row: dict[int, Decimal],
     allowed_sizes: tuple[int, ...],
@@ -1595,46 +1590,122 @@ def _try_k_uniform_groups(
     return True, assignment, 1, status_name, timed_out
 
 
-def _try_k_uniform_groups_stable(
-    amount_groups: list[_AmountGroup],
-    bill_count: int,
-    paise: int,
-    group_count: int,
-    attempt_seconds: float,
-) -> tuple[bool, dict[int, list[int]], int, str, bool]:
-    ok, assignment, seen, solved_name, timed = _try_k_uniform_groups(
-        amount_groups, bill_count, paise, group_count, attempt_seconds
-    )
-    if ok and assignment:
-        return ok, assignment, seen, solved_name, False
-    if not timed:
-        return ok, assignment, seen, solved_name, timed
-    retry = min(attempt_seconds * 2.5, 20.0)
-    ok2, assignment2, seen2, solved_name2, timed2 = _try_k_uniform_groups(
-        amount_groups, bill_count, paise, group_count, retry
-    )
-    return ok2, assignment2, seen + seen2, solved_name2, timed2
+def _pool_from_amount_groups(amount_groups: list[_AmountGroup]) -> dict[int, Decimal]:
+    pool: dict[int, Decimal] = {}
+    for group in amount_groups:
+        for index in group.row_indices:
+            pool[index] = paise_to_amount(group.paise)
+    return pool
 
 
-def _try_k_variable_size_groups_stable(
-    amount_groups: list[_AmountGroup],
+def _maximize_disjoint_groups_cp_sat(
+    amounts_by_row: dict[int, Decimal],
     allowed_sizes: tuple[int, ...],
-    paise: int,
-    group_count: int,
-    attempt_seconds: float,
-) -> tuple[bool, dict[int, list[int]], int, str, bool]:
-    ok, assignment, seen, solved_name, timed = _try_k_variable_size_groups(
-        amount_groups, allowed_sizes, paise, group_count, attempt_seconds
-    )
-    if ok and assignment:
-        return ok, assignment, seen, solved_name, False
-    if not timed:
-        return ok, assignment, seen, solved_name, timed
-    retry = min(attempt_seconds * 2.5, 20.0)
-    ok2, assignment2, seen2, solved_name2, timed2 = _try_k_variable_size_groups(
-        amount_groups, allowed_sizes, paise, group_count, retry
-    )
-    return ok2, assignment2, seen + seen2, solved_name2, timed2
+    target_paise: int,
+    time_limit_seconds: float,
+    progress: ProgressCallback | None,
+) -> _UniformGroupPack:
+    """One CP-SAT model: maximize the number of disjoint exact-sum groups."""
+    allowed_sizes = tuple(sorted({int(n) for n in allowed_sizes if int(n) > 0}))
+    if not allowed_sizes:
+        return _UniformGroupPack({}, 0, False, "INFEASIBLE")
+    min_size = allowed_sizes[0]
+    single_size = len(allowed_sizes) == 1
+    fixed_count = allowed_sizes[0] if single_size else 0
+
+    bills: list[tuple[int, int]] = []
+    divisor = 0
+    for row_index, amount in amounts_by_row.items():
+        bill_paise = _amount_to_paise(amount)
+        if bill_paise <= 0 or bill_paise > target_paise:
+            continue
+        bills.append((row_index, bill_paise))
+        divisor = gcd(divisor, bill_paise)
+    bills.sort(key=lambda item: item[0])
+    divisor = divisor or 1
+    if target_paise % divisor != 0 or not bills:
+        return _UniformGroupPack({}, 0, False, "INFEASIBLE")
+
+    max_k = len(bills) // min_size
+    if max_k <= 0:
+        return _UniformGroupPack({}, 0, False, "INFEASIBLE")
+
+    if progress is not None:
+        progress(0.32, f"Building model for up to {max_k} groups")
+
+    model = cp_model.CpModel()
+    active = [model.NewBoolVar(f"active_{slot}") for slot in range(max_k)]
+    for slot in range(max_k - 1):
+        model.Add(active[slot] >= active[slot + 1])
+
+    assign: dict[tuple[int, int], cp_model.IntVar] = {}
+    for bill_index in range(len(bills)):
+        for slot in range(max_k):
+            assign[(bill_index, slot)] = model.NewBoolVar(f"x_{bill_index}_{slot}")
+
+    for bill_index in range(len(bills)):
+        model.Add(sum(assign[(bill_index, slot)] for slot in range(max_k)) <= 1)
+
+    size_domain = cp_model.Domain.FromValues(list(allowed_sizes))
+    size_vars: list[cp_model.IntVar] = []
+    if not single_size:
+        size_vars = [model.NewIntVarFromDomain(size_domain, f"size_{slot}") for slot in range(max_k)]
+
+    for slot in range(max_k):
+        count_terms = [assign[(bill_index, slot)] for bill_index in range(len(bills))]
+        amount_terms = [assign[(bill_index, slot)] * bills[bill_index][1] for bill_index in range(len(bills))]
+        for bill_index in range(len(bills)):
+            model.Add(assign[(bill_index, slot)] <= active[slot])
+        if single_size:
+            model.Add(sum(count_terms) == fixed_count).OnlyEnforceIf(active[slot])
+            model.Add(sum(count_terms) == 0).OnlyEnforceIf(active[slot].Not())
+            model.Add(sum(amount_terms) == target_paise).OnlyEnforceIf(active[slot])
+        else:
+            size_var = size_vars[slot]
+            model.Add(sum(count_terms) == size_var).OnlyEnforceIf(active[slot])
+            model.Add(sum(count_terms) == 0).OnlyEnforceIf(active[slot].Not())
+            model.Add(sum(amount_terms) == target_paise).OnlyEnforceIf(active[slot])
+
+    model.Maximize(sum(active))
+
+    if progress is not None:
+        progress(0.5, "Maximizing groups (single OR-Tools solve)")
+    solver = cp_model.CpSolver()
+    _configure_deterministic_solver(solver, time_limit_seconds)
+    status = solver.Solve(model)
+    status_name = solver.StatusName(status)
+    timed_out = status == cp_model.UNKNOWN
+
+    if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+        return _UniformGroupPack({}, 1, timed_out, status_name)
+
+    assignment: dict[int, list[int]] = {}
+    group_id = 1
+    for slot in range(max_k):
+        if not solver.Value(active[slot]):
+            continue
+        row_indices = sorted(
+            bills[bill_index][0]
+            for bill_index in range(len(bills))
+            if solver.Value(assign[(bill_index, slot)])
+        )
+        total_paise = sum(
+            bills[bill_index][1]
+            for bill_index in range(len(bills))
+            if solver.Value(assign[(bill_index, slot)])
+        )
+        if total_paise != target_paise:
+            return _UniformGroupPack({}, 1, False, "SOLVER_ERROR")
+        bill_total = len(row_indices)
+        if single_size:
+            if bill_total != fixed_count:
+                return _UniformGroupPack({}, 1, False, "SOLVER_ERROR")
+        elif bill_total not in allowed_sizes:
+            return _UniformGroupPack({}, 1, False, "SOLVER_ERROR")
+        assignment[group_id] = row_indices
+        group_id += 1
+
+    return _UniformGroupPack(assignment, 1, timed_out, status_name)
 
 
 def _max_uniform_groups_joint(
@@ -1644,92 +1715,13 @@ def _max_uniform_groups_joint(
     time_limit_seconds: float,
     progress: ProgressCallback | None,
 ) -> _UniformGroupPack:
-    max_groups = sum(len(group.row_indices) for group in amount_groups) // bill_count
-    if max_groups <= 0:
-        return _UniformGroupPack({}, 0, False, "INFEASIBLE")
-
-    deadline = time.perf_counter() + time_limit_seconds
-    attempt_seconds = _solver_attempt_budget(time_limit_seconds, max_groups)
-    best_assignment: dict[int, list[int]] = {}
-    best_k = 0
-    solutions_seen = 0
-    timed_out = False
-    status_name = "INFEASIBLE"
-    low, high = 0, max_groups
-
-    while low <= high and time.perf_counter() < deadline:
-        mid = (low + high) // 2
-        if mid <= 0:
-            low = 1
-            continue
-        if progress is not None:
-            progress(0.35, f"Checking {mid} groups together")
-        if time.perf_counter() >= deadline:
-            timed_out = True
-            break
-        ok, assignment, seen, solved_name, timed = _try_k_uniform_groups_stable(
-            amount_groups, bill_count, paise, mid, attempt_seconds
-        )
-        solutions_seen += seen
-        if ok and assignment:
-            best_k = mid
-            best_assignment = assignment
-            status_name = solved_name
-            low = mid + 1
-            continue
-        if timed:
-            timed_out = True
-            break
-        high = mid - 1
-
-    probe_k = best_k + 1
-    while probe_k <= max_groups and time.perf_counter() < deadline:
-        if progress is not None:
-            progress(0.55, f"Verifying {probe_k} groups")
-        slice_seconds = max(attempt_seconds, deadline - time.perf_counter())
-        ok, assignment, seen, solved_name, timed = _try_k_uniform_groups_stable(
-            amount_groups, bill_count, paise, probe_k, slice_seconds
-        )
-        solutions_seen += seen
-        if ok and assignment:
-            best_k = probe_k
-            best_assignment = assignment
-            status_name = solved_name
-            probe_k += 1
-            continue
-        if timed:
-            timed_out = True
-        break
-
-    if best_k == 0 and time.perf_counter() < deadline:
-        ok, assignment, seen, solved_name, timed = _try_k_uniform_groups_stable(
-            amount_groups, bill_count, paise, 1, attempt_seconds
-        )
-        solutions_seen += seen
-        if ok and assignment:
-            best_assignment = assignment
-            best_k = 1
-            status_name = solved_name
-        if timed:
-            timed_out = True
-
-    if best_k > 0 and time.perf_counter() < deadline:
-        left = max(0.5, deadline - time.perf_counter())
-        ok, assignment, seen, solved_name, timed = _try_k_uniform_groups_stable(
-            amount_groups, bill_count, paise, best_k, left
-        )
-        solutions_seen += seen
-        if ok and assignment:
-            best_assignment = assignment
-            status_name = solved_name
-            timed_out = False
-        elif timed:
-            timed_out = True
-
-    if time.perf_counter() >= deadline - 0.05 and probe_k <= max_groups:
-        timed_out = True
-
-    return _UniformGroupPack(best_assignment, solutions_seen, timed_out, status_name)
+    return _maximize_disjoint_groups_cp_sat(
+        _pool_from_amount_groups(amount_groups),
+        (int(bill_count),),
+        paise,
+        time_limit_seconds,
+        progress,
+    )
 
 
 def _try_k_variable_size_groups(
@@ -1815,102 +1807,13 @@ def _max_variable_size_groups_joint(
     time_limit_seconds: float,
     progress: ProgressCallback | None,
 ) -> _UniformGroupPack:
-    allowed_sizes = tuple(sorted(set(int(n) for n in allowed_sizes)))
-    if len(allowed_sizes) == 1:
-        return _max_uniform_groups_joint(
-            amount_groups, allowed_sizes[0], paise, time_limit_seconds, progress
-        )
-    min_size = allowed_sizes[0]
-    bill_pool: dict[int, Decimal] = {}
-    for group in amount_groups:
-        for index in group.row_indices:
-            bill_pool[index] = paise_to_amount(group.paise)
-    max_groups = sum(len(group.row_indices) for group in amount_groups) // min_size
-    if max_groups <= 0:
-        return _UniformGroupPack({}, 0, False, "INFEASIBLE")
-
-    deadline = time.perf_counter() + time_limit_seconds
-    attempt_seconds = _solver_attempt_budget(time_limit_seconds, max_groups)
-    best_assignment: dict[int, list[int]] = {}
-    best_k = 0
-    solutions_seen = 0
-    timed_out = False
-    status_name = "INFEASIBLE"
-    low, high = 0, max_groups
-
-    while low <= high and time.perf_counter() < deadline:
-        mid = (low + high) // 2
-        if mid <= 0:
-            low = 1
-            continue
-        if progress is not None:
-            progress(0.35, f"Checking {mid} groups together")
-        if time.perf_counter() >= deadline:
-            timed_out = True
-            break
-        ok, assignment, seen, solved_name, timed = _try_k_variable_size_groups_stable(
-            amount_groups, allowed_sizes, paise, mid, attempt_seconds
-        )
-        solutions_seen += seen
-        if ok and assignment:
-            best_k = mid
-            best_assignment = assignment
-            status_name = solved_name
-            low = mid + 1
-            continue
-        if timed:
-            timed_out = True
-            break
-        high = mid - 1
-
-    probe_k = best_k + 1
-    while probe_k <= max_groups and time.perf_counter() < deadline:
-        if progress is not None:
-            progress(0.55, f"Verifying {probe_k} groups")
-        slice_seconds = max(attempt_seconds, deadline - time.perf_counter())
-        ok, assignment, seen, solved_name, timed = _try_k_variable_size_groups_stable(
-            amount_groups, allowed_sizes, paise, probe_k, slice_seconds
-        )
-        solutions_seen += seen
-        if ok and assignment:
-            best_k = probe_k
-            best_assignment = assignment
-            status_name = solved_name
-            probe_k += 1
-            continue
-        if timed:
-            timed_out = True
-        break
-
-    if best_k == 0 and time.perf_counter() < deadline:
-        ok, assignment, seen, solved_name, timed = _try_k_variable_size_groups_stable(
-            amount_groups, allowed_sizes, paise, 1, attempt_seconds
-        )
-        solutions_seen += seen
-        if ok and assignment:
-            best_assignment = assignment
-            best_k = 1
-            status_name = solved_name
-        if timed:
-            timed_out = True
-
-    if best_k > 0 and time.perf_counter() < deadline:
-        left = max(0.5, deadline - time.perf_counter())
-        ok, assignment, seen, solved_name, timed = _try_k_variable_size_groups_stable(
-            amount_groups, allowed_sizes, paise, best_k, left
-        )
-        solutions_seen += seen
-        if ok and assignment:
-            best_assignment = assignment
-            status_name = solved_name
-            timed_out = False
-        elif timed:
-            timed_out = True
-
-    if time.perf_counter() >= deadline - 0.05 and probe_k <= max_groups:
-        timed_out = True
-
-    return _UniformGroupPack(best_assignment, solutions_seen, timed_out, status_name)
+    return _maximize_disjoint_groups_cp_sat(
+        _pool_from_amount_groups(amount_groups),
+        allowed_sizes,
+        paise,
+        time_limit_seconds,
+        progress,
+    )
 
 
 def _assert_exact(row_indices: list[int], amounts_by_row: dict[int, Decimal], target_paise: int) -> None:
