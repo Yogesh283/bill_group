@@ -580,14 +580,14 @@ function renderDashboard(resultId, k, targetPaise) {
       const sum = g.indices.reduce((s, idx) => s + billByIndex.get(idx).paise, 0);
       return `<details class="mb-2 rounded-lg border border-slate-200 bg-white p-3" open>
         <summary class="cursor-pointer font-semibold text-indigo-800">Group ${g.groupNo} · Round ${g.round} · ${g.indices.length} bills · ₹${paiseToRupee(sum)}</summary>
-        <table class="mt-2 w-full text-sm"><thead><tr class="text-left text-slate-500"><th>#</th><th>Rd</th><th>KNO</th>${state.deptCol >= 0 ? "<th>Dept</th>" : ""}<th>Row</th><th>₹</th></tr></thead><tbody>${rows}</tbody></table>
+        <table class="mt-2 w-full text-sm"><thead><tr class="text-left text-slate-500"><th>#</th><th>Rd</th><th>KNO</th>${state.deptCol >= 0 ? "<th>Department</th>" : ""}<th>Row</th><th>₹</th></tr></thead><tbody>${rows}</tbody></table>
       </details>`;
     })
     .join("");
   $("tabGrouped").innerHTML = groupedHtml || '<p class="text-slate-500">No groups yet.</p>';
 
   $("tabRemaining").innerHTML =
-    `<table class="w-full text-sm"><thead><tr class="text-left text-slate-500 border-b"><th>Sr</th><th>KNO</th>${state.deptCol >= 0 ? "<th>Dept</th>" : ""}<th>Row</th><th class="text-right">₹</th></tr></thead><tbody>` +
+    `<table class="w-full text-sm"><thead><tr class="text-left text-slate-500 border-b"><th>Sr</th><th>KNO</th>${state.deptCol >= 0 ? "<th>Department</th>" : ""}<th>Row</th><th class="text-right">₹</th></tr></thead><tbody>` +
     state.remaining
       .map(
         (b, i) =>
@@ -606,7 +606,7 @@ function exportExtraColumnIndexes() {
 function exportHeaderRow() {
   const hasDept = state.deptCol >= 0;
   const header = ["KNO"];
-  if (hasDept) header.push("Department / Vibhag");
+  if (hasDept) header.push("Department");
   header.push("Bill Amount (₹)");
   for (const i of exportExtraColumnIndexes()) header.push(state.columns[i]);
   return header;
@@ -683,7 +683,7 @@ function refreshPreview() {
   const thead = state.columns
     .map(
       (c, i) =>
-        `<th class="px-2 py-1 text-left ${i === state.amountCol ? "bg-emerald-100" : i === state.knoCol && !state.useRowAsKno ? "bg-sky-100" : i === state.deptCol ? "bg-amber-100" : ""}">${c}${i === state.amountCol ? " (₹)" : i === state.knoCol ? " (KNO)" : i === state.deptCol ? " (Dept)" : ""}</th>`
+        `<th class="px-2 py-1 text-left whitespace-nowrap ${i === state.amountCol ? "bg-emerald-100" : i === state.knoCol && !state.useRowAsKno ? "bg-sky-100" : i === state.deptCol ? "bg-amber-100" : ""}">${c}${i === state.amountCol ? " (₹)" : i === state.knoCol ? " (KNO)" : i === state.deptCol ? " (Department)" : ""}</th>`
     )
     .join("");
   const tbody = preview
